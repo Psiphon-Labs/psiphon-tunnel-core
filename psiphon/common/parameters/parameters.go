@@ -873,7 +873,7 @@ var defaultParameters = map[string]struct {
 	MeekMaxPollIntervalJitter:                  {value: 0.1, minimum: 0.0},
 	MeekPollIntervalMultiplier:                 {value: 1.5, minimum: 0.0},
 	MeekPollIntervalJitter:                     {value: 0.1, minimum: 0.0},
-	MeekApplyPollIntervalMultiplierProbability: {value: 0.5},
+	MeekApplyPollIntervalMultiplierProbability: {value: 0.5, minimum: 0.0},
 	MeekRoundTripRetryDeadline:                 {value: 5 * time.Second, minimum: 1 * time.Millisecond, flags: useNetworkLatencyMultiplier},
 	MeekRoundTripRetryMinDelay:                 {value: 50 * time.Millisecond, minimum: time.Duration(0)},
 	MeekRoundTripRetryMaxDelay:                 {value: 1 * time.Second, minimum: time.Duration(0)},
@@ -2655,7 +2655,7 @@ func (p ParametersAccessor) InproxyBrokerSpecs(names ...string) InproxyBrokerSpe
 	return InproxyBrokerSpecsValue{}
 }
 
-// InproxyBrokerSpecs returns a InproxyBrokerSpecs parameter value.
+// InproxyCompartmentIDs returns a InproxyCompartmentIDs parameter value.
 func (p ParametersAccessor) InproxyCompartmentIDs(name string) InproxyCompartmentIDsValue {
 	value := InproxyCompartmentIDsValue{}
 	p.snapshot.getValue(name, &value)

@@ -2690,7 +2690,7 @@ func (config *Config) GetNoticesFilename() string {
 	return filepath.Join(config.GetPsiphonDataDirectory(), NoticesFilename)
 }
 
-// GetOldNoticeFilename returns the path where the rotated notices file will be
+// GetOldNoticesFilename returns the path where the rotated notices file will be
 // created.
 func (config *Config) GetOldNoticesFilename() string {
 	return filepath.Join(config.GetPsiphonDataDirectory(), OldNoticesFilename)
@@ -2916,7 +2916,7 @@ func (config *Config) makeConfigParameters() map[string]interface{} {
 	}
 
 	if len(config.LimitTLSProfiles) > 0 {
-		applyParameters[parameters.LimitTLSProfiles] = protocol.TunnelProtocols(config.LimitTLSProfiles)
+		applyParameters[parameters.LimitTLSProfiles] = protocol.TLSProfiles(config.LimitTLSProfiles)
 	}
 
 	if len(config.LimitQUICVersions) > 0 {
@@ -5017,11 +5017,11 @@ func (config *Config) setDialParametersHash() error {
 	}
 	if config.InproxySTUNServerAddresses != nil {
 		hash.Write([]byte("InproxySTUNServerAddresses"))
-		hash.Write([]byte(fmt.Sprintf("%+v", config.InproxyProxySTUNServerAddresses)))
+		hash.Write([]byte(fmt.Sprintf("%+v", config.InproxySTUNServerAddresses)))
 	}
 	if config.InproxySTUNServerAddressesRFC5780 != nil {
 		hash.Write([]byte("InproxySTUNServerAddressesRFC5780"))
-		hash.Write([]byte(fmt.Sprintf("%+v", config.InproxyProxySTUNServerAddressesRFC5780)))
+		hash.Write([]byte(fmt.Sprintf("%+v", config.InproxySTUNServerAddressesRFC5780)))
 	}
 	if config.InproxyProxySTUNServerAddresses != nil {
 		hash.Write([]byte("InproxyProxySTUNServerAddresses"))

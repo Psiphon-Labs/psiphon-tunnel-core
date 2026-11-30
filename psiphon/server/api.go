@@ -1634,7 +1634,7 @@ var baseDialParams = []requestParamSpec{
 	{"conjure_stun", isAnyString, requestParamOptional},
 	{"conjure_empty_packet", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
 	{"conjure_network", isAnyString, requestParamOptional},
-	{"conjure_port_number", isAnyString, requestParamOptional},
+	{"conjure_port_number", isIntString, requestParamOptional},
 	{"split_tunnel", isBooleanFlag, requestParamOptional | requestParamLogFlagAsBool},
 	{"split_tunnel_regions", isRegionCode, requestParamOptional | requestParamArray},
 	{"dns_preresolved", isAnyString, requestParamOptional},
@@ -2490,6 +2490,12 @@ func isServerEntrySource(value string) bool {
 const iso8601Date = "2006-01-02T15:04:05.999999999Z0700"
 
 func isISO8601Date(value string) bool {
+	// Bound the length so that a value with an excessive number of
+	// fractional second digits is not accepted and then truncated, when
+	// logged, into a value that no longer parses.
+	if len(value) > MAX_API_PARAM_STRING_LENGTH {
+		return false
+	}
 	_, err := time.Parse(iso8601Date, value)
 	return err == nil
 }

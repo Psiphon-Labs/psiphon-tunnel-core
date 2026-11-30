@@ -913,7 +913,11 @@ func init() {
 
 		{209, "light_proxy_id", unpaddedBase64Converter},
 
-		// Next key value = 212
+		// Specs: server.baseDialParams
+
+		{212, "steering_ip", nil},
+
+		// Next key value = 213
 	}
 
 	for _, spec := range packedAPIParameterSpecs {

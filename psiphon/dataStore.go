@@ -3232,7 +3232,7 @@ func DSLSetLastUntunneledFetchTime(time time.Time) error {
 	return errors.Trace(err)
 }
 
-// DSLGetLastUntunneledFetchTime returns the timestamp of the last
+// DSLGetLastTunneledFetchTime returns the timestamp of the last
 // successfully completed tunneled DSL fetch.
 func DSLGetLastTunneledFetchTime() (time.Time, error) {
 	value, err := getTimeKeyValue(datastoreDSLLastTunneledFetchTimeKey)

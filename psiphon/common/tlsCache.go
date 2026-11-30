@@ -35,7 +35,7 @@ type TLSClientSessionCacheWrapper struct {
 	sessionKey string
 }
 
-// WrapUtlsClientSessionCache wraps a tls.ClientSessionCache with an alternative
+// WrapClientSessionCache wraps a tls.ClientSessionCache with an alternative
 // hard-coded session key, ignoring the SNI-based key that crypto/tls passes to Put/Get,
 // which may be incompatible with the SNI obfuscation transforms.
 // If the sessionKey is empty (TLS_NULL_SESSION_KEY), SetSessionKey has to be called
@@ -83,7 +83,7 @@ func (c *TLSClientSessionCacheWrapper) SetSessionKey(key string) {
 	c.sessionKey = key
 }
 
-// UtlClientSessionCacheWrapper is a wrapper around utls.ClientSessionCache
+// UtlsClientSessionCacheWrapper is a wrapper around utls.ClientSessionCache
 // that provides a hard-coded key for the cache.
 // It implements the TLSClientSessionCacheWrapper interface.
 type UtlsClientSessionCacheWrapper struct {

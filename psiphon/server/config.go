@@ -768,7 +768,7 @@ func (config *Config) GetRegion() string {
 	return config.region
 }
 
-// GetServerEntryTag adds a log field for the server entry tag associated with
+// AddServerEntryTag adds a log field for the server entry tag associated with
 // the server.
 //
 // Limitation: for servers with more than one entry in OwnEncodedServerEntries,

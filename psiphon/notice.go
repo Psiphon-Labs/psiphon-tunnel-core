@@ -1525,7 +1525,7 @@ type NoticeLineWriter struct {
 	lineBuffer strings.Builder
 }
 
-// NoticeLineWriter initializes a new NoticeLineWriter
+// NewNoticeLineWriter initializes a new NoticeLineWriter
 func NewNoticeLineWriter(noticeType string) *NoticeLineWriter {
 	return &NoticeLineWriter{noticeType: noticeType}
 }
