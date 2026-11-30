@@ -6735,7 +6735,6 @@ func startLightProxy(
 		DisableDSLFetcher:                    true,
 		EnableRunningLightProxy:              true,
 		ProxyMaxCommonClients:                &maxClients,
-		ProxyMaxPersonalClients:              &maxClients,
 		ProxySessionPrivateKey:               proxyPrivateKey.String(),
 		ProxyPersonalCompartmentID:           proxyConfig.PersonalCompartmentID,
 		LightProxyTrustedProxyAuthorization:  base64.StdEncoding.EncodeToString(trustedProxyAuthorization),
@@ -6747,6 +6746,9 @@ func startLightProxy(
 		LightProxyPassthroughAddress:         proxyConfig.PassthroughAddress,
 		LightProxyDialAuthorizationPublicKey: tunnelDialAuthorizationPublicKey,
 		LightProxyAllowBogons:                true,
+	}
+	if config.ProxyPersonalCompartmentID != "" {
+		config.ProxyMaxPersonalClients = &maxClients
 	}
 	if err := config.Commit(false); err != nil {
 		return nil, "", nil, errors.Trace(err)
@@ -6763,7 +6765,7 @@ func startLightProxy(
 		return nil, "", nil, errors.TraceNew("Controller proxy ID does not match entry")
 	}
 
-	// StartLightProxy requires Controller.Run; the LightProxyAllowed notice
+	// StartLightProxy requires Controller.Run; the LightProxyStartReady notice
 	// reports when it may be called.
 	//
 	// Limitation: this Controller runs alongside the client Controller and
@@ -6772,13 +6774,13 @@ func startLightProxy(
 	// its distinct client platform lets the server logs for the proxy and
 	// the client be told apart.
 
-	allowed := make(chan struct{}, 1)
+	startReady := make(chan struct{}, 1)
 	err = psiphon.SetNoticeWriter(psiphon.NewNoticeReceiver(
 		func(notice []byte) {
 			noticeType, _, err := psiphon.GetNotice(notice)
-			if err == nil && noticeType == "LightProxyAllowed" {
+			if err == nil && noticeType == "LightProxyStartReady" {
 				select {
-				case allowed <- struct{}{}:
+				case startReady <- struct{}{}:
 				default:
 				}
 			}
@@ -6802,13 +6804,13 @@ func startLightProxy(
 	}
 
 	select {
-	case <-allowed:
+	case <-startReady:
 	case <-runDone:
 		stopProxy()
 		return nil, "", nil, errors.TraceNew("unexpected Controller.Run exit")
 	case <-time.After(5 * time.Second):
 		stopProxy()
-		return nil, "", nil, errors.TraceNew("timeout awaiting LightProxyAllowed")
+		return nil, "", nil, errors.TraceNew("timeout awaiting LightProxyStartReady")
 	}
 
 	if err := controller.StartLightProxy(nil); err != nil {

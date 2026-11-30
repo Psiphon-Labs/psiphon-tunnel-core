@@ -456,6 +456,10 @@ func runTestInproxy(doMustUpgrade bool) error {
 		tacticsNetworkID string) func(_ string, _ bool, _ []byte) bool {
 
 		return func(networkID string, _ bool, tacticsPayload []byte) bool {
+			if len(tacticsPayload) == 0 {
+				return false
+			}
+
 			pendingProxyTacticsCallbacksMutex.Lock()
 			defer pendingProxyTacticsCallbacksMutex.Unlock()
 

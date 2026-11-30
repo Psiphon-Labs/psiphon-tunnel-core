@@ -726,6 +726,12 @@ type Config struct {
 	// and Light proxies. When set, other proxy limit fields are ignored.
 	// Otherwise, omitted Proxy* limits use their deprecated Inproxy*
 	// counterparts, and reduced schedule fields remain applicable.
+	//
+	// Note: personal max clients must be 0 when ProxyPersonalCompartmentID
+	// is not set. Commit and Controller.SetPersonalProxyLimits check this;
+	// calling ProxyLimits.SetPersonalLimits directly does not, and the
+	// in-proxy proxy would then announce for common pairing under the
+	// personal limits.
 	ProxyLimits *common.ProxyLimits `json:"-"`
 
 	// ProxyMaxCommonClients limits concurrent common clients.
@@ -1431,17 +1437,16 @@ type Config struct {
 	LightProxyDialTimeoutMilliseconds             *int     `json:",omitempty"`
 	LightProxyInactivityTimeoutMilliseconds       *int     `json:",omitempty"`
 
-	LightTunnelAllowProxy                                 *bool `json:",omitempty"`
-	LightTunnelProxyPreHeaderDeadlineMinMilliseconds      *int  `json:",omitempty"`
-	LightTunnelProxyPreHeaderDeadlineMaxMilliseconds      *int  `json:",omitempty"`
-	LightTunnelProxyUpstreamDialTimeoutMilliseconds       *int  `json:",omitempty"`
-	LightTunnelProxyRelayInactivityTimeoutMilliseconds    *int  `json:",omitempty"`
-	LightTunnelProxyPerIPRateLimitQuantity                *int  `json:",omitempty"`
-	LightTunnelProxyPerIPRateLimitIntervalMilliseconds    *int  `json:",omitempty"`
-	LightTunnelProxyPerIPMaxConcurrent                    *int  `json:",omitempty"`
-	LightTunnelProxyTotalActivityNoticePeriodMilliseconds *int  `json:",omitempty"`
-	LightTunnelProxyReportPaddingMinBytes                 *int  `json:",omitempty"`
-	LightTunnelProxyReportPaddingMaxBytes                 *int  `json:",omitempty"`
+	LightTunnelProxyPreHeaderDeadlineMinMilliseconds      *int `json:",omitempty"`
+	LightTunnelProxyPreHeaderDeadlineMaxMilliseconds      *int `json:",omitempty"`
+	LightTunnelProxyUpstreamDialTimeoutMilliseconds       *int `json:",omitempty"`
+	LightTunnelProxyRelayInactivityTimeoutMilliseconds    *int `json:",omitempty"`
+	LightTunnelProxyPerIPRateLimitQuantity                *int `json:",omitempty"`
+	LightTunnelProxyPerIPRateLimitIntervalMilliseconds    *int `json:",omitempty"`
+	LightTunnelProxyPerIPMaxConcurrent                    *int `json:",omitempty"`
+	LightTunnelProxyTotalActivityNoticePeriodMilliseconds *int `json:",omitempty"`
+	LightTunnelProxyReportPaddingMinBytes                 *int `json:",omitempty"`
+	LightTunnelProxyReportPaddingMaxBytes                 *int `json:",omitempty"`
 
 	LightTunnelPersonalPairingDialRateLimitQuantity             *int `json:",omitempty"`
 	LightTunnelPersonalPairingDialRateLimitIntervalMilliseconds *int `json:",omitempty"`
@@ -1941,6 +1946,12 @@ func (config *Config) Commit(_ bool) error {
 
 			return errors.TraceNew(
 				"invalid ProxyMaxPersonalClients when personal compartment IDs are provided")
+		}
+		if config.ProxyPersonalCompartmentID == "" &&
+			maxPersonalClients > 0 {
+
+			return errors.TraceNew(
+				"invalid ProxyMaxPersonalClients when no personal compartment ID is provided")
 		}
 		if config.EnableRunningLightProxy &&
 			config.ProxyPersonalCompartmentID == "" &&
@@ -2763,8 +2774,7 @@ func (config *Config) IsInproxyProxyPersonalPairingMode() bool {
 // shutdown whether or not the Light proxy has been started.
 //
 // Limitation: a Light-only host making no broker requests cannot receive
-// MustUpgrade. Light has no broker exchange of its own. Use
-// LightTunnelAllowProxy tactics to stop those hosts.
+// MustUpgrade. Light has no broker exchange of its own.
 //
 // Other clients stop selecting in-proxy tunnel protocols without emitting
 // InproxyMustUpgrade. An initial limit phase already in progress may still
@@ -4042,10 +4052,6 @@ func (config *Config) makeConfigParameters() map[string]interface{} {
 
 	if config.LightProxyInactivityTimeoutMilliseconds != nil {
 		applyParameters[parameters.LightProxyInactivityTimeout] = fmt.Sprintf("%dms", *config.LightProxyInactivityTimeoutMilliseconds)
-	}
-
-	if config.LightTunnelAllowProxy != nil {
-		applyParameters[parameters.LightTunnelAllowProxy] = *config.LightTunnelAllowProxy
 	}
 
 	if config.LightTunnelProxyPreHeaderDeadlineMinMilliseconds != nil {

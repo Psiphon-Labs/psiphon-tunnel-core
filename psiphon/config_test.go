@@ -440,6 +440,11 @@ func TestConfigProxyReducedLimits(t *testing.T) {
 			config.InproxyEnableProxy = true
 			config.InproxyMaxCommonClients = 10
 			config.InproxyMaxPersonalClients = 1
+			personalCompartmentID, err := inproxy.MakeID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			config.InproxyProxyPersonalCompartmentID = personalCompartmentID.String()
 
 			err = config.Commit(false)
 			if testCase.expectedError != "" {
@@ -543,6 +548,37 @@ func TestControllerProxyReducedLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+
+	t.Run("PersonalLimitRequiresCompartmentID", func(t *testing.T) {
+		config := newRunningLightProxyTestConfig(t)
+		maxCommonClients := 10
+		config.ProxyMaxCommonClients = &maxCommonClients
+		config.ProxyPersonalCompartmentID = ""
+		err := config.Commit(false)
+		if err == nil || !strings.Contains(
+			err.Error(), "no personal compartment ID") {
+
+			t.Fatalf("unexpected Commit result: %v", err)
+		}
+
+		config = newRunningLightProxyTestConfig(t)
+		config.ProxyMaxCommonClients = &maxCommonClients
+		config.ProxyPersonalCompartmentID = ""
+		config.ProxyMaxPersonalClients = nil
+		if err := config.Commit(false); err != nil {
+			t.Fatal(err)
+		}
+		controller, err := NewController(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := controller.SetPersonalProxyLimits(1, 0, 0); err == nil {
+			t.Fatal("unexpected personal limit without compartment ID")
+		}
+		if err := controller.SetPersonalProxyLimits(0, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // stubDeviceBinder is a DeviceBinder that records the device name it would
@@ -643,6 +679,10 @@ func TestInproxySplitInterfaceCommonClients(t *testing.T) {
 		}
 		t.Cleanup(func() { os.RemoveAll(dataRootDirectory) })
 
+		personalCompartmentID, err := inproxy.MakeID()
+		if err != nil {
+			t.Fatal(err)
+		}
 		return &Config{
 			DataRootDirectory:                        dataRootDirectory,
 			PropagationChannelId:                     "ABCDEFGH",
@@ -653,6 +693,7 @@ func TestInproxySplitInterfaceCommonClients(t *testing.T) {
 			InproxyProxySplitUpstreamInterfaceName:   "upstream0",
 			InproxyProxySplitDownstreamInterfaceName: "downstream0",
 			InproxyMaxPersonalClients:                1,
+			InproxyProxyPersonalCompartmentID:        personalCompartmentID.String(),
 		}
 	}
 

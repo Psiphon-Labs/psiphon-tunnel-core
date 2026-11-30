@@ -95,6 +95,7 @@ type ProxyLimits struct {
 
 	overrideMaxCommonAnnouncements   int
 	overrideMaxPersonalAnnouncements int
+	disallowCommonAnnouncements      bool
 
 	activeCommonClients   int
 	activePersonalClients int
@@ -348,6 +349,18 @@ func (limits *ProxyLimits) OverrideMaxAnnouncements(
 	return nil
 }
 
+// DisallowCommonAnnouncements sets whether the common max announcements is
+// forced to 0. Common max clients is not changed, so active common clients,
+// and proxies that share common capacity without announcing, such as
+// light.Proxy, are not affected.
+func (limits *ProxyLimits) DisallowCommonAnnouncements(disallow bool) {
+
+	limits.mutex.Lock()
+	defer limits.mutex.Unlock()
+
+	limits.disallowCommonAnnouncements = disallow
+}
+
 // TryAcquireCommonClient attempts to acquire one common client slot.
 func (limits *ProxyLimits) TryAcquireCommonClient() (ProxyLimitReleaseFunc, bool) {
 	return limits.tryAcquireClient(false)
@@ -458,6 +471,10 @@ func (limits *ProxyLimits) getCommonLimitsLocked(now time.Time) (
 	if limits.overrideMaxCommonAnnouncements > 0 &&
 		limits.overrideMaxCommonAnnouncements < maxAnnouncements {
 		maxAnnouncements = limits.overrideMaxCommonAnnouncements
+	}
+
+	if limits.disallowCommonAnnouncements {
+		maxAnnouncements = 0
 	}
 
 	return

@@ -119,6 +119,7 @@ type Controller struct {
 	inproxyProxyAnnouncementLimits          *inproxyProxyAnnouncementLimits
 	inproxyHandleTacticsMutex               sync.Mutex
 	inproxyLastStoredTactics                time.Time
+	inproxyProxyDisallowCommon              atomic.Bool
 	establishSignalForceTacticsFetch        chan struct{}
 
 	serverEntryIterationMetricsMutex                    sync.Mutex
@@ -138,10 +139,9 @@ type Controller struct {
 	proxyLimits            *common.ProxyLimits
 	proxySessionPrivateKey inproxy.SessionPrivateKey
 
-	lightProxyMutex   sync.Mutex
-	lightProxyCancel  context.CancelFunc
-	lightProxyResult  chan error
-	lightProxyAllowed bool
+	lightProxyMutex  sync.Mutex
+	lightProxyCancel context.CancelFunc
+	lightProxyResult chan error
 }
 
 // NewController initializes a new controller.
@@ -399,10 +399,6 @@ func NewController(config *Config) (controller *Controller, err error) {
 		tacticAppliedReceivers = append(tacticAppliedReceivers, controller.inproxyProxyAnnouncementLimits)
 	}
 
-	if config.EnableRunningLightProxy {
-		tacticAppliedReceivers = append(tacticAppliedReceivers, controller)
-	}
-
 	controller.config.SetTacticsAppliedReceivers(tacticAppliedReceivers)
 	controller.config.SetSignalComponentFailure(controller.SignalComponentFailure)
 	controller.config.SetServerEntryIterationMetricsUpdater(controller.updateServerEntryIterationResetMetrics)
@@ -601,10 +597,10 @@ func (controller *Controller) Run(ctx context.Context) {
 		}()
 	}
 
-	// Emit LightProxyAllowed before starting the in-proxy proxy, so that it
-	// precedes any InproxyProxyStopped.
+	// Emit LightProxyStartReady before starting the in-proxy proxy, so that
+	// it precedes any InproxyProxyStopped.
 	if controller.config.EnableRunningLightProxy {
-		controller.updateLightProxyAllowed()
+		NoticeLightProxyStartReady()
 	}
 
 	if controller.config.InproxyEnableProxy {
@@ -720,7 +716,8 @@ func (controller *Controller) SetCommonProxyLimits(
 
 // SetPersonalProxyLimits updates personal limits for the enabled proxies.
 // Active connections use the new rates and remain open. Calls fail if a
-// reduced schedule is configured or both client limits would be zero.
+// reduced schedule is configured, both client limits would be zero, or
+// maxClients is not zero and ProxyPersonalCompartmentID is not set.
 func (controller *Controller) SetPersonalProxyLimits(
 	maxClients int,
 	upstreamBytesPerSecond int,
@@ -728,6 +725,10 @@ func (controller *Controller) SetPersonalProxyLimits(
 
 	if controller.proxyLimits == nil {
 		return errors.TraceNew("proxy limits are not enabled")
+	}
+	if controller.config.ProxyPersonalCompartmentID == "" && maxClients > 0 {
+		return errors.TraceNew(
+			"ProxyMaxPersonalClients must be 0 without ProxyPersonalCompartmentID")
 	}
 
 	return errors.Trace(controller.proxyLimits.SetPersonalLimits(
@@ -748,7 +749,7 @@ func (controller *Controller) GetLightProxyID() (string, error) {
 // StartLightProxy starts the Light proxy and waits for its listeners to bind.
 // Empty listenAddresses uses the config's addresses.
 // EnableRunningLightProxy is required; stop an active proxy before restarting.
-// May be called only while Run is running; the LightProxyAllowed notice
+// May be called only while Run is running; the LightProxyStartReady notice
 // reports when a call may succeed.
 //
 // Limitation: an app may have no host-based ingress limits; see light.Proxy.
@@ -768,13 +769,6 @@ func (controller *Controller) StartLightProxy(
 	}
 	if controller.runCtx.Err() != nil {
 		return errors.TraceNew("controller is shutting down")
-	}
-
-	p := controller.config.GetParameters().Get()
-	allowProxy := p.Bool(parameters.LightTunnelAllowProxy)
-	p.Close()
-	if !allowProxy {
-		return errors.TraceNew("Light proxy is not allowed")
 	}
 
 	if controller.lightProxyResult != nil {
@@ -844,52 +838,14 @@ func (controller *Controller) StopLightProxy() error {
 	return nil
 }
 
-// TacticsApplied implements the TacticsAppliedReceiver interface. It is
-// called when tactics have changed and applies potentially changed parameters.
-func (controller *Controller) TacticsApplied() error {
-	controller.updateLightProxyAllowed()
-	return nil
-}
-
-// updateLightProxyAllowed stops the Light proxy when tactics do not allow
-// it. It emits LightProxyAllowed when StartLightProxy may be called: once
-// Run has set runCtx and tactics allow the proxy, and again each time
-// tactics change from not allowing the proxy to allowing it. It emits
-// LightProxyDisallowed each time tactics change to not allowing the proxy.
-func (controller *Controller) updateLightProxyAllowed() {
-	controller.lightProxyMutex.Lock()
-
-	p := controller.config.GetParameters().Get()
-	allowProxy := p.Bool(parameters.LightTunnelAllowProxy)
-	p.Close()
-
-	var cancel context.CancelFunc
-	nowAllowed := false
-	nowDisallowed := false
-	if !allowProxy {
-		cancel = controller.lightProxyCancel
-		controller.lightProxyCancel = nil
-		nowDisallowed = controller.lightProxyAllowed
-		controller.lightProxyAllowed = false
-	} else if !controller.lightProxyAllowed &&
-		controller.runCtx != nil && controller.runCtx.Err() == nil {
-
-		controller.lightProxyAllowed = true
-		nowAllowed = true
+// inproxyProxyHasPersonalCapacity indicates whether the in-proxy proxy can
+// announce for personal pairing, which InproxyAllowProxy does not restrict.
+func (controller *Controller) inproxyProxyHasPersonalCapacity() bool {
+	if controller.config.ProxyPersonalCompartmentID == "" {
+		return false
 	}
-	controller.lightProxyMutex.Unlock()
-
-	// Emit LightProxyDisallowed before the proxy stops, so that it precedes
-	// LightProxyStopped.
-	if nowDisallowed {
-		NoticeLightProxyDisallowed()
-	}
-	if cancel != nil {
-		cancel()
-	}
-	if nowAllowed {
-		NoticeLightProxyAllowed()
-	}
+	_, maxPersonalClients, _, _, _ := controller.proxyLimits.GetPersonalLimits()
+	return maxPersonalClients > 0
 }
 
 func (controller *Controller) runLightProxy(
@@ -5056,9 +5012,12 @@ func (controller *Controller) runInproxyProxy() {
 		}
 	}
 
-	// Don't announce proxies if tactics indicates it won't be allowed. This
-	// is also enforced on the broker; this client-side check cuts down on
-	// load from well-behaved proxies.
+	// Don't announce for common pairing if tactics indicates it won't be
+	// allowed. This is also enforced on the broker; this client-side check
+	// cuts down on load from well-behaved proxies. As on the broker,
+	// personal pairing is always allowed. inproxyProxyAnnouncementLimits
+	// stops and resumes common announcements as tactics change; here, the
+	// proxy is not started when it also has no personal capacity.
 	//
 	// This early check is enforced only when there are tactics, as indicated
 	// by presence of a tactics tag. In the proxy-only case where broker
@@ -5066,12 +5025,22 @@ func (controller *Controller) runInproxyProxy() {
 	// may return before any tactics are fetched, in which case
 	// InproxyAllowProxy will always evaluate to the default, false.
 	// inproxyHandleProxyTacticsPayload will check InproxyAllowProxy again,
-	// after an initial proxy announce returns fresh tactics.
+	// after the initial PreCheckTactics request.
 
 	p := controller.config.GetParameters().Get()
-	disallowProxy := !p.Bool(parameters.InproxyAllowProxy) && p.Tag() != ""
+	disallowCommon := !p.Bool(parameters.InproxyAllowProxy) && p.Tag() != ""
 	activityNoticePeriod := p.Duration(parameters.InproxyProxyTotalActivityNoticePeriod)
 	p.Close()
+
+	disallowProxy := false
+	if disallowCommon {
+		if controller.inproxyProxyHasPersonalCapacity() {
+			controller.inproxyProxyDisallowCommon.Store(true)
+			NoticeInfo("inproxy proxy: common pairing not allowed")
+		} else {
+			disallowProxy = true
+		}
+	}
 
 	// Using an upstream proxy is also an incompatible case.
 	useUpstreamProxy := controller.config.UpstreamProxyURL != ""
@@ -5479,13 +5448,59 @@ func (controller *Controller) inproxyGetProxyAnnounceDelayParameters() (
 		p.Float(parameters.InproxyProxyAnnounceDelayJitter)
 }
 
-// inproxyHandleProxyTacticsPayload handles new tactics returned from the
-// proxy and returns when tactics have changed.
+// inproxyHandleProxyTacticsPayload implements
+// inproxy.ProxyConfig.HandleTacticsPayload. It applies any tactics payload
+// and then checks InproxyAllowProxy.
 //
-// inproxyHandleTacticsPayload duplicates some tactics-handling code from
-// doHandshakeRequest.
+// The check runs for every response, with or without new tactics, so that
+// a proxy that starts without tactics, or with DisableTactics, is checked
+// after its initial PreCheckTactics request.
 func (controller *Controller) inproxyHandleProxyTacticsPayload(
 	stopProxy context.CancelFunc,
+	networkID string, compressTactics bool, tacticsPayload []byte) bool {
+
+	appliedNewTactics := false
+	if len(tacticsPayload) > 0 {
+		appliedNewTactics = controller.inproxyApplyProxyTacticsPayload(
+			networkID, compressTactics, tacticsPayload)
+	}
+
+	p := controller.config.GetParameters().Get()
+	disallowCommon := !p.Bool(parameters.InproxyAllowProxy)
+	p.Close()
+
+	// Emit the notice only when common pairing changes to not allowed.
+	if !controller.inproxyProxyDisallowCommon.Swap(disallowCommon) &&
+		disallowCommon {
+
+		NoticeInfo("inproxy proxy: common pairing not allowed")
+	}
+
+	// In proxy-only mode, stop the in-proxy proxy when tactics disallow
+	// common pairing and it has no personal capacity. Keep the Controller
+	// running if a hosted Light proxy is enabled.
+	//
+	// In all other cases the in-proxy proxy keeps running, without common
+	// announcements; see inproxyProxyAnnouncementLimits.
+	if disallowCommon &&
+		controller.config.DisableTunnels &&
+		!controller.inproxyProxyHasPersonalCapacity() {
+
+		stopProxy()
+		if !controller.config.EnableRunningLightProxy {
+			controller.SignalComponentFailure()
+		}
+	}
+
+	return appliedNewTactics
+}
+
+// inproxyApplyProxyTacticsPayload handles new tactics returned from the
+// proxy and returns when tactics have changed.
+//
+// inproxyApplyProxyTacticsPayload duplicates some tactics-handling code from
+// doHandshakeRequest.
+func (controller *Controller) inproxyApplyProxyTacticsPayload(
 	networkID string, compressTactics bool, tacticsPayload []byte) bool {
 
 	if controller.config.DisableTactics {
@@ -5564,28 +5579,6 @@ func (controller *Controller) inproxyHandleProxyTacticsPayload(
 		}
 	} else {
 		appliedNewTactics = false
-	}
-
-	if appliedNewTactics {
-
-		// In proxy-only mode, stop the in-proxy proxy when tactics disallow it.
-		// Keep the Controller running if a hosted Light proxy is enabled.
-		//
-		// Limitation: does not immediately stop proxy in dual proxy/tunnel mode.
-
-		p := controller.config.GetParameters().Get()
-		disallowProxy := !p.Bool(parameters.InproxyAllowProxy)
-		p.Close()
-
-		if disallowProxy {
-			NoticeInproxyProxyDisallowed()
-			if controller.config.DisableTunnels {
-				stopProxy()
-				if !controller.config.EnableRunningLightProxy {
-					controller.SignalComponentFailure()
-				}
-			}
-		}
 	}
 
 	return appliedNewTactics

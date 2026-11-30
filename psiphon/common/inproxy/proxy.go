@@ -163,7 +163,9 @@ type ProxyConfig struct {
 	ExcludeInterfaceName string
 
 	// HandleTacticsPayload is a callback that receives any tactics payload,
-	// provided by the broker in proxy announcement request responses.
+	// provided by the broker in proxy announcement request responses. It is
+	// called for each response to a request that checked for tactics, with
+	// an empty tacticsPayload when the broker provided none.
 	// HandleTacticsPayload must return true when the tacticsPayload includes
 	// new tactics, indicating that the proxy should reinitialize components
 	// controlled by tactics parameters.
@@ -305,6 +307,14 @@ func (p *Proxy) OverrideAnnouncementLimits(
 		p.proxyLimits.OverrideMaxAnnouncements(
 			maxCommonAnnouncements,
 			maxPersonalAnnouncements))
+}
+
+// DisallowCommonAnnouncements stops or resumes common announcements. See
+// common.ProxyLimits.DisallowCommonAnnouncements. As with other limit
+// changes, in-flight announcements are not interrupted, and a running proxy
+// applies the change within proxyLimitsCheckPeriod.
+func (p *Proxy) DisallowCommonAnnouncements(disallow bool) {
+	p.proxyLimits.DisallowCommonAnnouncements(disallow)
 }
 
 func newProxyLimitsFromConfig(config *ProxyConfig) (*common.ProxyLimits, error) {
@@ -701,8 +711,12 @@ func (p *Proxy) runInitialTacticsPrecheck(supervisorCtx context.Context) bool {
 			return false
 		}
 
-		maxCommonAnnouncements, _, _, _, _ := p.proxyLimits.GetCommonLimits()
-		isPersonal := maxCommonAnnouncements <= 0
+		// The broker responds to PreCheckTactics before matching, so this
+		// choice only selects the reported metrics and the backoff state.
+		// It uses max clients, which DisallowCommonAnnouncements does not
+		// change.
+		_, maxCommonClients, _, _, _ := p.proxyLimits.GetCommonLimits()
+		isPersonal := maxCommonClients <= 0
 
 		backOff, err := p.proxyOneClient(
 			supervisorCtx,
@@ -1399,7 +1413,9 @@ func (p *Proxy) proxyOneClient(
 		return backOff, errors.Trace(err)
 	}
 
-	if len(announceResponse.TacticsPayload) > 0 {
+	if p.config.HandleTacticsPayload != nil &&
+		(tacticsMode != proxyTacticsModeNone ||
+			len(announceResponse.TacticsPayload) > 0) {
 
 		// The TacticsPayload may include new tactics, or may simply signal,
 		// to the Psiphon client, that its tactics tag remains up-to-date and

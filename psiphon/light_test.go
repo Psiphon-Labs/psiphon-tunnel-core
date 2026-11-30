@@ -1740,7 +1740,7 @@ func TestControllerLightProxyLifecycle(t *testing.T) {
 					return
 				}
 				switch name {
-				case "LightProxyAllowed", "LightProxyDisallowed",
+				case "LightProxyStartReady",
 					"LightProxyListening", "LightProxyStarted",
 					"LightProxyStopped", "LightProxyListenError",
 					"InproxyProxyStopped", "Error", "Exiting":
@@ -1867,7 +1867,7 @@ func TestControllerLightProxyLifecycle(t *testing.T) {
 				return
 			}
 
-			waitNotice("LightProxyAllowed")
+			waitNotice("LightProxyStartReady")
 			if config.InproxyEnableProxy {
 				failure := waitNotice("InproxyProxyStopped")
 				if failure["reason"] != "no_broker_specs" {
@@ -1878,24 +1878,6 @@ func TestControllerLightProxyLifecycle(t *testing.T) {
 					t.Fatal("missing broker specs stopped Light hosting")
 				}
 			}
-
-			// Test: tactics reject Light proxy startup before binding listeners.
-
-			setAllowed := func(allowed bool) {
-				t.Helper()
-				if err := config.SetParameters("", false, map[string]interface{}{
-					parameters.LightTunnelAllowProxy: allowed,
-				}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			setAllowed(false)
-			waitNotice("LightProxyDisallowed")
-			if err := controller.StartLightProxy(nil); err == nil {
-				t.Fatal("unexpected start while Light hosting is disabled")
-			}
-			setAllowed(true)
-			waitNotice("LightProxyAllowed")
 
 			// Test: concurrent starts and stops.
 
@@ -1924,21 +1906,15 @@ func TestControllerLightProxyLifecycle(t *testing.T) {
 			}
 			addresses := readListening()
 
-			// Test: tactics stop the proxy once; restarting does not require
-			// calling StopLightProxy.
+			// Test: after the proxy stops without a StopLightProxy call,
+			// restarting does not require calling StopLightProxy.
 
 			stoppedResults <- controller.lightProxyResult
-			setAllowed(false)
-			waitNotice("LightProxyDisallowed")
+			controller.lightProxyMutex.Lock()
+			cancelProxy := controller.lightProxyCancel
+			controller.lightProxyMutex.Unlock()
+			cancelProxy()
 			waitNotice("LightProxyStopped")
-			setAllowed(false)
-			select {
-			case notice := <-notices:
-				t.Fatalf("unexpected repeated notice: %s", notice.name)
-			default:
-			}
-			setAllowed(true)
-			waitNotice("LightProxyAllowed")
 			if err := controller.StartLightProxy(addresses); err != nil {
 				t.Fatal(err)
 			}
@@ -2066,11 +2042,21 @@ func TestControllerInproxyDisallow(t *testing.T) {
 
 	for _, startup := range []bool{true, false} {
 		for _, disableTunnels := range []bool{true, false} {
-			for _, hostedLight := range []bool{true, false} {
-				name := fmt.Sprintf("Startup=%t/DisableTunnels=%t/HostedLight=%t",
-					startup, disableTunnels, hostedLight)
+			for _, c := range [][2]bool{
+				{true, true}, {true, false}, {false, true}, {false, false}} {
+
+				hostedLight, personal := c[0], c[1]
+				name := fmt.Sprintf(
+					"Startup=%t/DisableTunnels=%t/HostedLight=%t/Personal=%t",
+					startup, disableTunnels, hostedLight, personal)
 				t.Run(name, func(t *testing.T) {
 					config := newRunningLightProxyTestConfig(t)
+					maxCommonClients := 2
+					config.ProxyMaxCommonClients = &maxCommonClients
+					if !personal {
+						config.ProxyPersonalCompartmentID = ""
+						config.ProxyMaxPersonalClients = nil
+					}
 					config.InproxyEnableProxy = true
 					config.InproxySkipAwaitFullyConnected = true
 					config.DisableTunnels = disableTunnels
@@ -2090,8 +2076,7 @@ func TestControllerInproxyDisallow(t *testing.T) {
 					defer controller.currentNetworkCancelFunc(nil)
 
 					err = config.SetParameters("initial", false, map[string]interface{}{
-						parameters.InproxyAllowProxy:     !startup,
-						parameters.LightTunnelAllowProxy: true,
+						parameters.InproxyAllowProxy: !startup,
 					})
 					if err != nil {
 						t.Fatal(err)
@@ -2134,12 +2119,30 @@ func TestControllerInproxyDisallow(t *testing.T) {
 						controller.runInproxyProxy()
 						controller.runWaitGroup.Wait()
 					} else {
+						// Relay tactics to the proxy limits as
+						// runInproxyProxy does.
+						proxy, err := inproxy.NewProxy(&inproxy.ProxyConfig{
+							ProxyLimits: controller.proxyLimits,
+						})
+						if err != nil {
+							t.Fatal(err)
+						}
+						err = controller.inproxyProxyAnnouncementLimits.SetProxy(proxy)
+						if err != nil {
+							t.Fatal(err)
+						}
+						maxAnnouncements, _, _, _, _ :=
+							controller.proxyLimits.GetCommonLimits()
+						if maxAnnouncements != maxCommonClients {
+							t.Fatalf("unexpected max common announcements: %d",
+								maxAnnouncements)
+						}
+
 						encodedTactics, err := json.Marshal(&tactics.Tactics{
 							TTL:         "1h",
 							Probability: 1,
 							Parameters: map[string]interface{}{
-								parameters.InproxyAllowProxy:     false,
-								parameters.LightTunnelAllowProxy: true,
+								parameters.InproxyAllowProxy: false,
 							},
 						})
 						if err != nil {
@@ -2157,14 +2160,37 @@ func TestControllerInproxyDisallow(t *testing.T) {
 
 							t.Fatal("broker tactics were not applied")
 						}
-						if got := proxyCtx.Err() != nil; got != disableTunnels {
-							t.Fatalf("in-proxy cancelled = %t, want %t", got, disableTunnels)
+						wantCancelled := disableTunnels && !personal
+						if got := proxyCtx.Err() != nil; got != wantCancelled {
+							t.Fatalf("in-proxy cancelled = %t, want %t", got, wantCancelled)
+						}
+
+						// Common announcements stop; common clients, and
+						// personal announcements, are not limited.
+						maxAnnouncements, maxClients, _, _, _ :=
+							controller.proxyLimits.GetCommonLimits()
+						if maxAnnouncements != 0 || maxClients != maxCommonClients {
+							t.Fatalf("unexpected common limits: %d, %d",
+								maxAnnouncements, maxClients)
+						}
+						maxAnnouncements, _, _, _, _ =
+							controller.proxyLimits.GetPersonalLimits()
+						if (maxAnnouncements > 0) != personal {
+							t.Fatalf("unexpected max personal announcements: %d",
+								maxAnnouncements)
 						}
 					}
 
-					wantControllerStopped := disableTunnels && !hostedLight
+					// With personal capacity, startup passes the allow check
+					// and then stops on the test's missing broker specs.
+					wantControllerStopped := disableTunnels && !hostedLight &&
+						(startup || !personal)
+					wantReason := "not_allowed"
+					if personal {
+						wantReason = "no_broker_specs"
+					}
 					if startup && (stoppedNotice == nil ||
-						stoppedNotice["reason"] != "not_allowed") {
+						stoppedNotice["reason"] != wantReason) {
 
 						t.Fatalf("unexpected stopped notice: %v", stoppedNotice)
 					}
@@ -2180,6 +2206,54 @@ func TestControllerInproxyDisallow(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+
+	// Test: a response without a tactics payload, as after the initial
+	// PreCheckTactics request, is also checked.
+	for _, disableTactics := range []bool{true, false} {
+		for _, allow := range []bool{true, false} {
+			name := fmt.Sprintf(
+				"NoPayload/DisableTactics=%t/Allow=%t", disableTactics, allow)
+			t.Run(name, func(t *testing.T) {
+				config := newRunningLightProxyTestConfig(t)
+				maxCommonClients := 2
+				config.ProxyMaxCommonClients = &maxCommonClients
+				config.ProxyPersonalCompartmentID = ""
+				config.ProxyMaxPersonalClients = nil
+				config.InproxyEnableProxy = true
+				config.DisableTunnels = true
+				config.DisableTactics = disableTactics
+				config.EnableRunningLightProxy = false
+				if allow {
+					config.InproxyAllowProxy = &allow
+				}
+				if err := config.Commit(false); err != nil {
+					t.Fatal(err)
+				}
+				controller, err := NewController(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				controller.runCtx, controller.stopRunning =
+					context.WithCancel(context.Background())
+				defer controller.stopRunning()
+				defer controller.currentNetworkCancelFunc(nil)
+
+				proxyCtx, stopProxy := context.WithCancel(controller.runCtx)
+				defer stopProxy()
+				if controller.inproxyHandleProxyTacticsPayload(
+					stopProxy, config.GetNetworkID(), false, nil) {
+
+					t.Fatal("unexpected applied tactics")
+				}
+				if got := proxyCtx.Err() != nil; got != !allow {
+					t.Fatalf("in-proxy cancelled = %t, want %t", got, !allow)
+				}
+				if got := controller.runCtx.Err() != nil; got != !allow {
+					t.Fatalf("Controller stopped = %t, want %t", got, !allow)
+				}
+			})
 		}
 	}
 }

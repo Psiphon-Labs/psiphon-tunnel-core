@@ -608,7 +608,6 @@ const (
 	LightProxyDialTimeout                                   = "LightProxyDialTimeout"
 	LightProxyInactivityTimeout                             = "LightProxyInactivityTimeout"
 	LightProxyLimitDestinationAddresses                     = "LightProxyLimitDestinationAddresses"
-	LightTunnelAllowProxy                                   = "LightTunnelAllowProxy"
 	LightTunnelProxyPreHeaderDeadlineMin                    = "LightTunnelProxyPreHeaderDeadlineMin"
 	LightTunnelProxyPreHeaderDeadlineMax                    = "LightTunnelProxyPreHeaderDeadlineMax"
 	LightTunnelProxyUpstreamDialTimeout                     = "LightTunnelProxyUpstreamDialTimeout"
@@ -1127,6 +1126,8 @@ var defaultParameters = map[string]struct {
 	// Note: useNetworkLatencyMultiplier is not applied to request timeouts
 	// since timeouts are strictly enforced on the broker server-side.
 
+	// InproxyAllowProxy applies to common pairing only. Proxies with
+	// personal compartment IDs may always announce.
 	InproxyAllowProxy:                                  {value: false},
 	InproxyAllowClient:                                 {value: false, flags: serverSideOnly},
 	InproxyAllowDomainFrontedDestinations:              {value: false, flags: serverSideOnly},
@@ -1347,7 +1348,6 @@ var defaultParameters = map[string]struct {
 	LightProxyInactivityTimeout:            {value: 2 * time.Minute, minimum: 1 * time.Second},
 	LightProxyLimitDestinationAddresses:    {value: []string{}},
 
-	LightTunnelAllowProxy:                     {value: true},
 	LightTunnelProxyPreHeaderDeadlineMin:      {value: 30 * time.Second, minimum: time.Duration(0)},
 	LightTunnelProxyPreHeaderDeadlineMax:      {value: 120 * time.Second, minimum: time.Duration(0)},
 	LightTunnelProxyUpstreamDialTimeout:       {value: 10 * time.Second, minimum: 1 * time.Second, flags: useNetworkLatencyMultiplier},

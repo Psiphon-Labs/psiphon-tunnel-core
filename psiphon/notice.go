@@ -1208,12 +1208,6 @@ func NoticeInproxyProxyStopped(reason, message string) {
 		"message", common.RedactIPAddressesString(message))
 }
 
-// NoticeInproxyProxyDisallowed reports a tactics restriction. In combined
-// proxy/tunnel mode this does not currently stop the running proxy.
-func NoticeInproxyProxyDisallowed() {
-	singletonNoticeLogger.outputNotice("InproxyProxyDisallowed", 0)
-}
-
 // NoticeInproxyProxyActivity reports proxy usage statistics. The stats are
 // for activity since the last NoticeInproxyProxyActivity report.
 //
@@ -1265,18 +1259,10 @@ func NoticeLightProxyAvailable() {
 	singletonNoticeLogger.outputNotice("LightProxyAvailable", 0)
 }
 
-// NoticeLightProxyAllowed reports that StartLightProxy may be called. It is
-// emitted once Controller.Run is ready, when tactics allow hosting a Light
-// proxy, and again each time tactics change to allow it.
-func NoticeLightProxyAllowed() {
-	singletonNoticeLogger.outputNotice("LightProxyAllowed", 0)
-}
-
-// NoticeLightProxyDisallowed reports that tactics no longer allow hosting a
-// Light proxy. A running Light proxy is stopped, and StartLightProxy fails
-// until LightProxyAllowed is emitted.
-func NoticeLightProxyDisallowed() {
-	singletonNoticeLogger.outputNotice("LightProxyDisallowed", 0)
+// NoticeLightProxyStartReady reports that StartLightProxy may be called. It
+// is emitted once per Controller.Run, when EnableRunningLightProxy is set.
+func NoticeLightProxyStartReady() {
+	singletonNoticeLogger.outputNotice("LightProxyStartReady", 0)
 }
 
 // NoticeLightProxyListening reports a bound Light proxy endpoint.

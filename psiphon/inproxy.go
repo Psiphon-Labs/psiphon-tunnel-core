@@ -3801,8 +3801,8 @@ func (s *InproxyNATStateManager) setPortMappingProbe(
 	s.portMappingProbe = portMappingProbe
 }
 
-// inproxyProxyAnnouncementLimits relays tactics proxy limits overrides to the
-// specified inproxy proxy.
+// inproxyProxyAnnouncementLimits relays tactics proxy limits overrides, and
+// InproxyAllowProxy, to the specified inproxy proxy.
 type inproxyProxyAnnouncementLimits struct {
 	mutex  sync.Mutex
 	config *Config
@@ -3846,6 +3846,12 @@ func (limits *inproxyProxyAnnouncementLimits) setLimitsLocked() error {
 
 	commonOverride := p.Int(parameters.InproxyProxyAnnounceCommonOverride)
 	personalOverride := p.Int(parameters.InproxyProxyAnnouncePersonalOverride)
+
+	// Common announcements are not sent until tactics allow them. Without
+	// tactics, InproxyAllowProxy is the default, false, and the proxy's
+	// initial PreCheckTactics request fetches tactics.
+	limits.proxy.DisallowCommonAnnouncements(
+		!p.Bool(parameters.InproxyAllowProxy))
 
 	return errors.Trace(limits.proxy.OverrideAnnouncementLimits(
 		commonOverride,
