@@ -367,6 +367,11 @@ func NewMeekServer(
 				ObfuscationRootSecret:            obfuscationRootSecret,
 				ObfuscationAntiReplayHistorySize: support.Config.InproxyObfuscationAntiReplayHistorySize,
 				ServerEntrySignaturePublicKey:    support.Config.InproxyBrokerServerEntrySignaturePublicKey,
+				PendingSessionsMaxSize:           support.Config.InproxyBrokerPendingSessionsMaxSize,
+				ClientSessionsMaxSize:            support.Config.InproxyBrokerClientSessionsMaxSize,
+				ClientSessionsTTL:                time.Duration(support.Config.InproxyBrokerClientSessionsTTLSeconds) * time.Second,
+				ProxyServerSessionsMaxSize:       support.Config.InproxyBrokerProxyServerSessionsMaxSize,
+				ProxyServerSessionsTTL:           time.Duration(support.Config.InproxyBrokerProxyServerSessionsTTLSeconds) * time.Second,
 			})
 		if err != nil {
 			return nil, errors.Trace(err)

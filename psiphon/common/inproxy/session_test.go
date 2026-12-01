@@ -579,11 +579,22 @@ func (t *testSessionRoundTripper) RoundTrip(
 	} else {
 
 		if t.checkSessionExpiration {
-			if t.sessions.sessions.EstimatedSize() != 1 {
+
+			// The session is in the pending cache until it is established,
+			// and then in only the default priority cache.
+			cache := t.sessions.pendingSessions
+			if isRequestRoundTrip {
+				cache = t.sessions.sessions
+			}
+			total := 0
+			for _, cache := range t.sessions.caches() {
+				total += cache.EstimatedSize()
+			}
+			if cache.EstimatedSize() != 1 || total != 1 {
 				return nil, errors.TraceNew("unexpected session cache state")
 			}
-			for sessionID := range t.sessions.sessions.All() {
-				_, expiration, ok := t.sessions.sessions.GetWithExpiration(sessionID)
+			for sessionID := range cache.All() {
+				_, expiration, ok := cache.GetWithExpiration(sessionID)
 				if !ok {
 					return nil, errors.TraceNew("missing session")
 				}

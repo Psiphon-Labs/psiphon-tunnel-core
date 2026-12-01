@@ -263,6 +263,16 @@ type BrokerConfig struct {
 	// can be included, per list, in one request. If 0, the value
 	// MaxCompartmentIDs is used.
 	MaxCompartmentIDs int
+
+	// Session cache limits; see ResponderSessions. Sessions with clients
+	// and sessions with proxies and servers are cached separately, as are
+	// sessions that are not yet established. When 0, defaults are used.
+	// These values are applied only when the broker is created.
+	PendingSessionsMaxSize     int
+	ClientSessionsMaxSize      int
+	ClientSessionsTTL          time.Duration
+	ProxyServerSessionsMaxSize int
+	ProxyServerSessionsTTL     time.Duration
 }
 
 // BrokerLoggedEvent is an error type which indicates that the broker has
@@ -294,17 +304,6 @@ func NewBroker(config *BrokerConfig) (*Broker, error) {
 
 	initiatorSessions := NewInitiatorSessions(config.PrivateKey)
 
-	// responderSessions are secure sessions initiated by clients and proxies
-	// and used to send requests to the broker. Clients and proxies are
-	// configured to establish sessions only with specified broker public keys.
-
-	responderSessions, err := NewResponderSessions(
-		config.PrivateKey, config.ObfuscationRootSecret,
-		config.ObfuscationAntiReplayHistorySize)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-
 	// The broker ID is the broker's session public key in Curve25519 form.
 	publicKey, err := config.PrivateKey.GetPublicKey()
 	if err != nil {
@@ -321,7 +320,6 @@ func NewBroker(config *BrokerConfig) (*Broker, error) {
 		config:            config,
 		brokerID:          ID(brokerID),
 		initiatorSessions: initiatorSessions,
-		responderSessions: responderSessions,
 		matcher: NewMatcher(&MatcherConfig{
 			Logger: config.Logger,
 
@@ -348,6 +346,27 @@ func NewBroker(config *BrokerConfig) (*Broker, error) {
 			DefaultTTL: 0,
 			MaxEntries: brokerRateLimiterMaxCacheEntries,
 		}),
+	}
+
+	// responderSessions are secure sessions initiated by clients, proxies
+	// and servers, and used to send requests to the broker. Clients and
+	// proxies are configured to establish sessions only with specified
+	// broker public keys.
+
+	b.responderSessions, err = NewPrioritizedResponderSessions(
+		config.PrivateKey,
+		config.ObfuscationRootSecret,
+		config.ObfuscationAntiReplayHistorySize,
+		b.classifySession,
+		&ResponderSessionsLimits{
+			PendingMaxSize:  config.PendingSessionsMaxSize,
+			MaxSize:         config.ClientSessionsMaxSize,
+			TTL:             config.ClientSessionsTTL,
+			PriorityMaxSize: config.ProxyServerSessionsMaxSize,
+			PriorityTTL:     config.ProxyServerSessionsTTL,
+		})
+	if err != nil {
+		return nil, errors.Trace(err)
 	}
 
 	b.pendingServerReports = lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, *pendingServerReport]{
@@ -535,13 +554,6 @@ func (b *Broker) HandleSessionPacket(
 	// responderSessions.HandlePacket handles both session establishment and
 	// request unwrapping, and invokes handleUnwrappedRequest once a session
 	// is established and a valid request unwrapped.
-	//
-	// TODO: Separate responder session caches for proxies/servers and clients
-	// (including DSL), to protect the smaller proxy/server population from
-	// client session churn. Classification by request type in
-	// handleUnwrappedRequest is too late to select the responder for the initial
-	// handshake. This requires a transport hint or moving sessions between
-	// caches after classification.
 
 	handleUnwrappedRequest := func(initiatorID ID, unwrappedRequestPayload []byte) ([]byte, error) {
 
@@ -646,6 +658,42 @@ func (b *Broker) HandleSessionPacket(
 			"HandlePacket returned packet and error")
 	}
 	return outPacket, nil
+}
+
+// classifySession gives high priority to sessions with proxies and with
+// known servers, so that these sessions, which are fewer and longer lived,
+// are not evicted to make room for sessions with clients. Clients include
+// in-proxy clients and DSL clients.
+//
+// Limitations:
+//   - A session is classified by its first request, which any initiator can
+//     send.
+//   - A server is known only after the broker has received a client offer for
+//     that server; see knownServerInitiatorIDs. A session established by a
+//     server before then, such as after a broker restart, has default
+//     priority until the server establishes a new session.
+//
+// Implements the ClassifySession callback.
+func (b *Broker) classifySession(
+	initiatorID ID, firstRequest []byte) SessionPriority {
+
+	recordType, err := peekRecordPreambleType(firstRequest)
+	if err != nil {
+		return SessionPriorityDefault
+	}
+
+	switch recordType {
+	case recordTypeAPIProxyAnnounceRequest,
+		recordTypeAPIProxyAnswerRequest:
+		return SessionPriorityHigh
+	case recordTypeAPIServerProxyQualityRequest:
+		_, ok := b.knownServerInitiatorIDs.Load(initiatorID)
+		if ok {
+			return SessionPriorityHigh
+		}
+	}
+
+	return SessionPriorityDefault
 }
 
 // handleProxyAnnounce receives a proxy announcement, awaits a matching
