@@ -36,7 +36,6 @@ import (
 const (
 	proxyQualityMaxEntries                 = 10000000
 	proxyQualityTTL                        = 24 * time.Hour
-	proxyQualityMaxPendingFailedMatches    = 1000000
 	proxyQualityPendingFailedMatchDeadline = 5 * time.Minute
 	proxyQualityFailedMatchThreshold       = 10
 	proxyQualityReporterMaxQueueEntries    = 5000000
@@ -54,18 +53,29 @@ type ProxyQualityState struct {
 	pendingFailedMatchDeadline time.Duration
 	failedMatchThreshold       int
 	entries                    *lrucache.LRUCache[string, *proxyQualityEntry]
-	pendingFailedMatches       *lrucache.LRUCache[string, pendingFailedMatch]
+
+	// startTime is the reference time for
+	// proxyQualityEntry.pendingFailedMatchDeadline.
+	startTime time.Time
 }
 
+// proxyQualityEntry fields are guarded by ProxyQualityState.mutex.
 type proxyQualityEntry struct {
-	clientASNCounts   ProxyQualityASNCounts
-	failedMatchCount  int
-	qualityGeneration uint64
-}
+	clientASNCounts  ProxyQualityASNCounts
+	failedMatchCount int
 
-type pendingFailedMatch struct {
-	entry             *proxyQualityEntry
-	qualityGeneration uint64
+	// pendingFailedMatchDeadline is the time at which a match, reported
+	// by Matched, is counted as failed, unless AddQuality is called
+	// first. It is zero when there is no pending failed match.
+	//
+	// A deadline that has passed is acted on by the next HasQuality,
+	// AddQuality or Matched call for the proxy; see
+	// applyPendingFailedMatch.
+	//
+	// The deadline is stored as nanoseconds of monotonic time since
+	// ProxyQualityState.startTime, and not as a time.Time, to keep entries
+	// small: there may be up to proxyQualityMaxEntries entries.
+	pendingFailedMatchDeadline int64
 }
 
 // NewProxyQuality creates a new ProxyQualityState.
@@ -84,16 +94,9 @@ func NewProxyQuality() *ProxyQualityState {
 			DefaultTTL: 0,
 			MaxEntries: proxyQualityMaxEntries,
 		}),
-	}
 
-	q.pendingFailedMatches = lrucache.NewLRUCache(
-		lrucache.LRUCacheConfig[string, pendingFailedMatch]{
-			MaxEntries: proxyQualityMaxPendingFailedMatches,
-			// Pending failed matches are added once and never read, so
-			// when the cache is full, the oldest, which is the nearest
-			// to its deadline, is evicted and recorded as a failed match.
-			OnEvicted: q.addFailedMatch,
-		})
+		startTime: time.Now(),
+	}
 
 	return q
 }
@@ -105,8 +108,10 @@ func NewProxyQuality() *ProxyQualityState {
 // extends an entry's TTL.
 //
 // pendingFailedMatchDeadline is the elapsed time between calling Match for a
-// given proxy, and subsequently incrementing that proxy's failed match
-// count, unless an AddQuality call is made in the meantime.
+// given proxy, and that match counting towards the proxy's failed match
+// count, unless an AddQuality call is made in the meantime. The count is
+// updated by the next HasQuality, AddQuality or Matched call for the proxy.
+// When pendingFailedMatchDeadline is 0, matches are not counted as failed.
 //
 // failedMatchThreshold is the threshold failed match count after which a
 // proxy's quality entry is deleted.
@@ -145,6 +150,11 @@ func (q *ProxyQualityState) HasQuality(
 
 	entry := entryValue
 
+	if !q.applyPendingFailedMatch(strProxyKey, entry) {
+		// The failed match threshold was reached.
+		return false
+	}
+
 	// Currently, the actual count value is not used; any count > 0
 	// is "quality".
 
@@ -171,6 +181,12 @@ func (q *ProxyQualityState) AddQuality(
 
 	entryValue, ok := q.entries.Get(strProxyKey)
 
+	// A failed match whose deadline passed before this call is counted
+	// first, and may remove the existing entry.
+	if ok && !q.applyPendingFailedMatch(strProxyKey, entryValue) {
+		ok = false
+	}
+
 	var entry *proxyQualityEntry
 	if ok {
 		entry = entryValue
@@ -182,7 +198,11 @@ func (q *ProxyQualityState) AddQuality(
 
 	// Reset the consecutive failed match count for existing entry.
 	entry.failedMatchCount = 0
-	entry.qualityGeneration++
+
+	// Clear any pending failed match. The actual pending match may still be
+	// in progress and may even fail, but the new quality event is considered
+	// sufficient to ignore that outcome.
+	entry.pendingFailedMatchDeadline = 0
 
 	// Add in counts.
 	for ASN, count := range counts {
@@ -191,14 +211,6 @@ func (q *ProxyQualityState) AddQuality(
 
 	// Set both updates the value and extends the TTL for any existing entry.
 	q.entries.Set(strProxyKey, entry, q.qualityTTL)
-
-	// Delete any pending failed match. The actual pending match may still be
-	// in progress and may even fail, but the new quality event is considered
-	// sufficient to ignore that outcome.
-	// The generation check in addFailedMatch also ignores notifications
-	// already queued before this success.
-
-	q.pendingFailedMatches.Delete(strProxyKey)
 }
 
 // Matched reports that, for the specified proxy, defined by its ID and ASN, a
@@ -217,9 +229,6 @@ func (q *ProxyQualityState) Matched(proxyID ID, proxyASN string) {
 	q.mutex.Lock()
 	defer q.mutex.Unlock()
 
-	// Cache expiration supplies the failed match deadline without a timer
-	// per pending match. Capacity eviction also records a failed match.
-
 	proxyKey := MakeProxyQualityKey(proxyID, proxyASN)
 
 	strProxyKey := string(proxyKey[:])
@@ -230,11 +239,29 @@ func (q *ProxyQualityState) Matched(proxyID ID, proxyASN string) {
 		return
 	}
 
-	// Add leaves an existing deadline unchanged.
-	q.pendingFailedMatches.Add(
-		strProxyKey,
-		pendingFailedMatch{entry: entry, qualityGeneration: entry.qualityGeneration},
-		q.pendingFailedMatchDeadline)
+	// Count an earlier match whose deadline has passed, before starting the
+	// countdown for this match.
+	if !q.applyPendingFailedMatch(strProxyKey, entry) {
+		// The failed match threshold was reached, and there is no longer
+		// any quality to remove if this match fails.
+		return
+	}
+
+	// When pendingFailedMatchDeadline is not positive, matches are not
+	// counted as failed; see SetParameters.
+	if q.pendingFailedMatchDeadline <= 0 {
+		return
+	}
+
+	// When there's already a pending failed match, leave the existing
+	// deadline in place and don't extend it.
+	if entry.pendingFailedMatchDeadline == 0 {
+
+		// The sum is positive, and so distinct from 0, which means no
+		// pending failed match.
+		entry.pendingFailedMatchDeadline =
+			q.monotonicNow() + int64(q.pendingFailedMatchDeadline)
+	}
 }
 
 // Flush clears all quality state.
@@ -244,32 +271,36 @@ func (q *ProxyQualityState) Flush() {
 	defer q.mutex.Unlock()
 
 	q.entries.Flush()
-
-	q.pendingFailedMatches.Flush()
 }
 
-// addFailedMatch records an expired or evicted pending match. Notifications
-// for quality state superseded by AddQuality or Flush are ignored.
-func (q *ProxyQualityState) addFailedMatch(
-	strProxyKey string, pending pendingFailedMatch, _ lrucache.EvictionReason) {
+// monotonicNow returns the nanoseconds of monotonic time elapsed since
+// q.startTime.
+func (q *ProxyQualityState) monotonicNow() int64 {
+	return int64(time.Since(q.startTime))
+}
 
-	q.mutex.Lock()
-	defer q.mutex.Unlock()
+// applyPendingFailedMatch counts a failed match if the entry has a pending
+// failed match whose deadline has passed. When the failed match threshold
+// is reached, the entry is deleted, removing the proxy's quality, and
+// applyPendingFailedMatch returns false. Assumes q.mutex is locked.
+func (q *ProxyQualityState) applyPendingFailedMatch(
+	strProxyKey string, entry *proxyQualityEntry) bool {
 
-	entryValue, ok := q.entries.Get(strProxyKey)
-	if !ok || entryValue != pending.entry ||
-		entryValue.qualityGeneration != pending.qualityGeneration {
-		return
+	if entry.pendingFailedMatchDeadline == 0 ||
+		q.monotonicNow() < entry.pendingFailedMatchDeadline {
+		return true
 	}
 
-	entry := entryValue
-
+	entry.pendingFailedMatchDeadline = 0
 	entry.failedMatchCount += 1
 
 	if entry.failedMatchCount >= q.failedMatchThreshold {
 		// Remove quality.
 		q.entries.Delete(strProxyKey)
+		return false
 	}
+
+	return true
 }
 
 // ProxyQualityReporter manages sending proxy quality requests to brokers.
