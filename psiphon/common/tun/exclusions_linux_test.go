@@ -25,6 +25,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -326,13 +327,28 @@ func TestExclusionsGetHostIPv4SubnetsNamespace(t *testing.T) {
 	if !containsPrivateSubnetIPv4(subnets) {
 		t.Errorf("10.0.0.0/8 route through eth1 not found")
 	}
+
+	// makeExcludedIndexes, as NewServer calls it, fails for that route,
+	// naming the setting that turns discovery off, and succeeds with
+	// discovery off.
+	config := &ServerConfig{Logger: testutils.NewTestLogger()}
+	_, err = makeExcludedIndexes(config, "tun0")
+	if err == nil ||
+		!strings.Contains(err.Error(), "10.0.0.0/8 is also routed through another interface") ||
+		!strings.Contains(err.Error(), "DisableHostSubnetDiscovery") {
+		t.Errorf("makeExcludedIndexes: got %v, want the 10.0.0.0/8 error", err)
+	}
+	config.DisableHostSubnetDiscovery = true
+	if _, err := makeExcludedIndexes(config, "tun0"); err != nil {
+		t.Errorf("makeExcludedIndexes: discovery off: %v", err)
+	}
 }
 
 // TestExclusionsClientConnectedResetsNAT checks that ClientConnected clears
 // NAT state left for the IPv4 and IPv6 addresses it assigns, as when those
-// addresses were last used by an expired session, and that NewServer's only
-// startup warning is for the few addresses the configured subnets leave. It
-// runs a server in a new network namespace. It must run as root, and needs
+// addresses were last used by an expired session, and that NewServer
+// starts without warnings, excluding only the configured subnet. It runs a
+// server in a new network namespace. It must run as root, and needs
 // /dev/net/tun, iptables and ip6tables; without them it fails, as the root
 // tests in tun_test.go do.
 func TestExclusionsClientConnectedResetsNAT(t *testing.T) {
@@ -375,10 +391,8 @@ func TestExclusionsClientConnectedResetsNAT(t *testing.T) {
 	addAddr(egress, &net.IPNet{IP: egressIPv4, Mask: net.CIDRMask(24, 32)}, 0)
 	addAddr(egress, &net.IPNet{IP: egressIPv6, Mask: net.CIDRMask(64, 128)}, unix.IFA_F_NODAD)
 
-	// Leave one client address, 10.0.0.3, so that the test knows which
-	// addresses ClientConnected assigns. AllowNoIPv6NetworkConfiguration is
-	// left false, so that NewServer fails unless the server's IPv6
-	// masquerading rule is in place.
+	// AllowNoIPv6NetworkConfiguration is left false, so that NewServer
+	// fails unless the server's IPv6 masquerading rule is in place.
 	logger := &recordingLogger{}
 	t.Cleanup(func() {
 		if t.Failed() {
@@ -389,12 +403,11 @@ func TestExclusionsClientConnectedResetsNAT(t *testing.T) {
 			}
 		}
 	})
-	configured := mustParseSubnets(t, excludeAllBut(t, "10.0.0.0/30")...)
 	config := &ServerConfig{
 		Logger:                      logger,
 		GetDNSResolverIPv4Addresses: func() []net.IP { return nil },
 		GetDNSResolverIPv6Addresses: func() []net.IP { return nil },
-		ExcludedIPv4Subnets:         configured,
+		ExcludedIPv4Subnets:         mustParseSubnets(t, "10.20.0.0/16"),
 	}
 	server, err := NewServer(config)
 	if err != nil {
@@ -402,22 +415,30 @@ func TestExclusionsClientConnectedResetsNAT(t *testing.T) {
 	}
 
 	// Discovery runs and skips the server's own tun device, so it finds
-	// nothing in 10.0.0.0/8: the only warning is for the few addresses that
-	// the configured subnets leave.
-	var warnings []logEntry
+	// nothing in 10.0.0.0/8: only the configured subnet is excluded, and
+	// there are no warnings.
+	var summaries, warnings []logEntry
 	for _, entry := range logger.entries {
+		if entry.message == "packet tunnel excluded subnets" {
+			summaries = append(summaries, entry)
+		}
 		if entry.level == "warning" {
 			warnings = append(warnings, entry)
 		}
 	}
-	wantExcluded := newExcludedIndexes(configured).String()
-	if len(warnings) != 1 ||
-		warnings[0].message != "packet tunnel excluded subnets leave few client addresses" ||
-		warnings[0].fields["excludedSubnets"] != wantExcluded ||
-		warnings[0].fields["hostSubnetDiscovery"] != true {
-		t.Fatalf("NewServer warnings: got %+v, want only few addresses left, excluding %s",
-			warnings, wantExcluded)
+	if len(warnings) != 0 || len(summaries) != 1 ||
+		summaries[0].fields["excludedSubnets"] != "10.20.0.0/16" ||
+		summaries[0].fields["hostSubnetDiscovery"] != true {
+		t.Fatalf("NewServer: got summaries %+v and warnings %+v, "+
+			"want only 10.20.0.0/16 excluded, with discovery", summaries, warnings)
 	}
+
+	// Leave one client address, 10.0.0.3, so that the test knows which
+	// addresses ClientConnected assigns. NewServer refuses so few, so the
+	// excluded indexes are replaced after it returns, before Start shares
+	// the server with other goroutines.
+	server.excludedIndexes = newExcludedIndexes(
+		mustParseSubnets(t, excludeAllBut(t, "10.0.0.0/30")...))
 
 	server.Start()
 	defer server.Stop()

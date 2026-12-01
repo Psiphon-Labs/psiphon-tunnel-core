@@ -31,17 +31,19 @@ import (
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/prng"
 )
 
-// minAvailableAddresses is the number of assignable client addresses below
-// which the excluded subnets are logged as a warning. Each client session holds
-// one address until it has had no packets for SessionIdleExpirySeconds, so a
-// server holds at most tens of thousands of addresses at once. Keeping that a
-// small share of the available addresses keeps allocateIndex searches short,
-// and keeps the reuse of an expired session's address rare; see resetRouting.
-// Falling below this takes excluding about 94% of privateSubnetIPv4.
+// minAvailableAddresses is the fewest assignable client addresses that the
+// excluded subnets may leave; with fewer, NewServer fails. Each client
+// session holds one address until it has had no packets for
+// SessionIdleExpirySeconds, so a server holds at most tens of thousands of
+// addresses at once. Keeping that a small share of the available addresses
+// keeps allocateIndex searches short, and keeps the reuse of an expired
+// session's address rare; see resetRouting. Falling below this takes
+// excluding about 94% of privateSubnetIPv4.
 const minAvailableAddresses = 1 << 20
 
-// maxLoggedExcludedSubnets is the number of excluded subnets listed in logs.
-// A host may have many routes, such as one per gateway or one per address.
+// maxLoggedExcludedSubnets is the number of excluded subnets listed in logs
+// and errors. A host may have many routes, such as one per gateway or one
+// per address.
 const maxLoggedExcludedSubnets = 32
 
 // indexRange is an inclusive range of session indexes.
@@ -204,7 +206,9 @@ const allocateIndexMaxTries = 100000
 // about two passes instead of after allocateIndexMaxTries. With more than
 // about 50,000 available, allocateIndexMaxTries applies instead, and with
 // more than about 100,000 it is less than one pass, as with nothing
-// excluded.
+// excluded. NewServer requires minAvailableAddresses, so a running server
+// always uses allocateIndexMaxTries; the smaller bound applies in tests,
+// and if that check changes.
 func (e *excludedIndexes) maxAllocateTries() int {
 	if e == nil {
 		return allocateIndexMaxTries
@@ -295,11 +299,31 @@ func ValidateExcludedIPv4Subnet(subnet *net.IPNet) error {
 	return nil
 }
 
+// ValidateExcludedIPv4Subnets checks subnets for use as
+// ServerConfig.ExcludedIPv4Subnets. It returns an error if any subnet fails
+// ValidateExcludedIPv4Subnet, or if together the subnets leave fewer than
+// minAvailableAddresses client addresses.
+func ValidateExcludedIPv4Subnets(subnets []*net.IPNet) error {
+	for _, subnet := range subnets {
+		err := ValidateExcludedIPv4Subnet(subnet)
+		if err != nil {
+			return errors.Trace(err)
+		}
+	}
+	excluded := newExcludedIndexes(subnets)
+	if available := excluded.available(); available < minAvailableAddresses {
+		return errors.Tracef(
+			"subnets leave %d client addresses, fewer than %d: %s",
+			available, minAvailableAddresses, excluded)
+	}
+	return nil
+}
+
 // makeExcludedIndexes returns the excluded indexes for
 // config.ExcludedIPv4Subnets and, unless config.DisableHostSubnetDiscovery
 // is set, the host subnets discovered by getHostIPv4Subnets. See
 // newServerExcludedIndexes. NewServer has already checked
-// config.ExcludedIPv4Subnets with ValidateExcludedIPv4Subnet.
+// config.ExcludedIPv4Subnets with ValidateExcludedIPv4Subnets.
 func makeExcludedIndexes(
 	config *ServerConfig, tunDeviceName string) (*excludedIndexes, error) {
 
@@ -315,19 +339,30 @@ func makeExcludedIndexes(
 		}
 	}
 
-	return newServerExcludedIndexes(
-		config.Logger, config.ExcludedIPv4Subnets, hostSubnets, discovery), nil
+	excluded, err := newServerExcludedIndexes(
+		config.Logger, config.ExcludedIPv4Subnets, hostSubnets, discovery)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	return excluded, nil
 }
 
+// discoveryErrorSuffix ends each newServerExcludedIndexes error. psiphond
+// sets DisableHostSubnetDiscovery with PacketTunnelDisableHostSubnetDiscovery.
+const discoveryErrorSuffix = " (found by host subnet discovery; " +
+	"DisableHostSubnetDiscovery turns it off)"
+
 // newServerExcludedIndexes returns the excluded indexes for the configured
-// and discovered host subnets, and logs them, with a warning for host
-// configurations that it can't work around. hostSubnetDiscovery is logged,
-// and is whether discovery ran.
+// and discovered host subnets, and logs them. It returns an error for host
+// configurations that exclusion can't work around; see the package
+// comment. Each error names DisableHostSubnetDiscovery, since discovered
+// subnets cause it. hostSubnetDiscovery is logged, and is whether
+// discovery ran.
 func newServerExcludedIndexes(
 	logger common.Logger,
 	configuredSubnets []*net.IPNet,
 	hostSubnets []*net.IPNet,
-	hostSubnetDiscovery bool) *excludedIndexes {
+	hostSubnetDiscovery bool) (*excludedIndexes, error) {
 
 	subnets := append(
 		append([]*net.IPNet(nil), configuredSubnets...), hostSubnets...)
@@ -339,22 +374,21 @@ func newServerExcludedIndexes(
 	// address, ties with the tun device's own route. Which route the host
 	// uses then isn't determined by prefix length, and replies to all
 	// clients may leave through the other interface. Excluding it would
-	// leave no addresses, so it's logged as a warning instead of returning
-	// an error that would stop the server. Configured subnets can't be equal
-	// to privateSubnetIPv4; see ValidateExcludedIPv4Subnet.
+	// leave no addresses. Configured subnets can't be equal to
+	// privateSubnetIPv4; see ValidateExcludedIPv4Subnet.
 	if containsPrivateSubnetIPv4(hostSubnets) {
-		logger.WithTraceFields(
-			common.LogFields{"privateSubnet": privateSubnetIPv4.String()}).Warning(
-			"packet tunnel private subnet is also routed through another interface")
+		return nil, errors.Tracef(
+			"%s is also routed through another interface%s",
+			privateSubnetIPv4, discoveryErrorSuffix)
 	}
 
 	// A host subnet that contains the server tun device address, 10.0.0.1,
 	// is excluded, but the server address itself is fixed, so the conflict
 	// remains. When it's the host's default gateway, for example, the host
 	// treats 10.0.0.1 as its own address: packets addressed to it stay on
-	// the host instead of reaching that subnet. This is logged as a warning
-	// instead of returning an error that would stop the server. See the TODO
-	// in the package comment.
+	// the host instead of reaching that subnet. See the TODO in the package
+	// comment. Configured subnets can't contain it; see
+	// ValidateExcludedIPv4Subnet.
 	//
 	// The transparent DNS address, 10.0.0.2, needs no such check: the server
 	// rewrites packets to and from it before they reach the host.
@@ -362,30 +396,30 @@ func newServerExcludedIndexes(
 	serverIPv4 := serverIP.To4()
 	serverIndex := int32(serverIPv4[1])<<16 | int32(serverIPv4[2])<<8 | int32(serverIPv4[3])
 	if excluded.contains(serverIndex) {
-		logger.WithTraceFields(
-			common.LogFields{
-				"excludedSubnets":        excluded.String(),
-				"serverTunDeviceAddress": serverIP.String(),
-			}).Warning(
-			"packet tunnel server tun device address conflicts with host subnet")
+		return nil, errors.Tracef(
+			"server tun device address %s is in a host subnet: %s%s",
+			serverIP, excluded, discoveryErrorSuffix)
 	}
 
-	// Few or no addresses left is also logged as a warning instead of
-	// returning an error that would stop the server; see minAvailableAddresses.
+	// See minAvailableAddresses. NewServer has already checked that the
+	// configured subnets alone leave enough, so discovered subnets
+	// contribute to any shortage here.
 	availableAddresses := excluded.available()
-	trace := logger.WithTraceFields(
+	if availableAddresses < minAvailableAddresses {
+		return nil, errors.Tracef(
+			"excluded subnets leave %d client addresses, fewer than %d: %s%s",
+			availableAddresses, minAvailableAddresses, excluded,
+			discoveryErrorSuffix)
+	}
+
+	logger.WithTraceFields(
 		common.LogFields{
 			"excludedSubnets":     excluded.String(),
 			"availableAddresses":  availableAddresses,
 			"hostSubnetDiscovery": hostSubnetDiscovery,
-		})
-	if availableAddresses < minAvailableAddresses {
-		trace.Warning("packet tunnel excluded subnets leave few client addresses")
-	} else {
-		trace.Info("packet tunnel excluded subnets")
-	}
+		}).Info("packet tunnel excluded subnets")
 
-	return excluded
+	return excluded, nil
 }
 
 // containsPrivateSubnetIPv4 returns true if a subnet in subnets has the

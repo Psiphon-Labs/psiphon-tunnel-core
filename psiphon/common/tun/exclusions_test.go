@@ -602,14 +602,10 @@ func (trace *recordingTrace) Error(args ...interface{})   { trace.log("error", a
 
 func TestExclusionsNewServerExcludedIndexes(t *testing.T) {
 
-	summary := func(level string, excludedSubnets string, available int, discovery bool) logEntry {
-		message := "packet tunnel excluded subnets"
-		if level == "warning" {
-			message = "packet tunnel excluded subnets leave few client addresses"
-		}
+	summary := func(excludedSubnets string, available int, discovery bool) logEntry {
 		return logEntry{
-			level:   level,
-			message: message,
+			level:   "info",
+			message: "packet tunnel excluded subnets",
 			fields: common.LogFields{
 				"excludedSubnets":     excludedSubnets,
 				"availableAddresses":  available,
@@ -618,151 +614,108 @@ func TestExclusionsNewServerExcludedIndexes(t *testing.T) {
 		}
 	}
 
-	privateSubnetWarning := logEntry{
-		level:   "warning",
-		message: "packet tunnel private subnet is also routed through another interface",
-		fields:  common.LogFields{"privateSubnet": "10.0.0.0/8"},
-	}
-
-	serverAddressWarning := logEntry{
-		level:   "warning",
-		message: "packet tunnel server tun device address conflicts with host subnet",
-		fields: common.LogFields{
-			"excludedSubnets":        "10.0.0.0/24",
-			"serverTunDeviceAddress": "10.0.0.1",
-		},
-	}
-
 	// enough leaves exactly minAvailableAddresses: 10.0.0.0/12 has 2^20 - 3
 	// assignable indexes, and 10.255.255.252/30 adds 3. tooFew leaves one
 	// fewer. Neither excludes 10.0.0.1.
 	enough := excludeAllBut(t, "10.0.0.0/12", "10.255.255.252/30")
 	tooFew := excludeAllBut(t, "10.0.0.0/12", "10.255.255.252/31")
 	enoughString := strings.Join(enough, ",")
-	tooFewString := strings.Join(tooFew, ",")
+	tooFewError := fmt.Sprintf(
+		"excluded subnets leave %d client addresses, fewer than %d: %s",
+		minAvailableAddresses-1, minAvailableAddresses, strings.Join(tooFew, ","))
+	serverAddressError := "server tun device address 10.0.0.1 is in a host subnet: "
 
+	// Each case either starts, logging only the info line, or fails with an
+	// error containing wantError, logging nothing.
 	testCases := []struct {
 		name       string
 		configured []string
 		discovered []string
 		discovery  bool
-		available  int
-		want       []logEntry
+		wantLog    logEntry
+		wantError  string
 	}{
 		{
 			name:      "nothing excluded",
 			discovery: true,
-			available: allAssignable,
-			want:      []logEntry{summary("info", "", allAssignable, true)},
+			wantLog:   summary("", allAssignable, true),
 		},
 		{
 			name:       "exactly minAvailableAddresses",
 			discovered: enough,
 			discovery:  true,
-			available:  minAvailableAddresses,
-			want: []logEntry{
-				summary("info", enoughString, minAvailableAddresses, true)},
+			wantLog:    summary(enoughString, minAvailableAddresses, true),
+		},
+		{
+			name:       "configured subnets, discovery off",
+			configured: []string{"10.20.0.0/16"},
+			wantLog:    summary("10.20.0.0/16", allAssignable-65536, false),
 		},
 		{
 			name:       "too few, configured",
 			configured: tooFew,
-			available:  minAvailableAddresses - 1,
-			want: []logEntry{
-				summary("warning", tooFewString, minAvailableAddresses-1, false)},
+			wantError:  tooFewError,
 		},
 		{
 			name:       "too few, discovered",
 			discovered: tooFew,
 			discovery:  true,
-			available:  minAvailableAddresses - 1,
-			want: []logEntry{
-				summary("warning", tooFewString, minAvailableAddresses-1, true)},
+			wantError:  tooFewError,
 		},
 		{
 			name:       "too few, combined",
 			configured: tooFew[:1],
 			discovered: tooFew[1:],
 			discovery:  true,
-			available:  minAvailableAddresses - 1,
-			want: []logEntry{
-				summary("warning", tooFewString, minAvailableAddresses-1, true)},
+			wantError:  tooFewError,
 		},
 		{
-			// The server still starts with nothing left; allocateIndex fails
-			// each session. See TestExclusionsAllocateIndexFull.
-			name:       "nothing left",
-			discovered: []string{"10.0.0.0/9", "10.128.0.0/9"},
-			discovery:  true,
-			available:  0,
-			want: []logEntry{
-				{
-					level:   "warning",
-					message: "packet tunnel server tun device address conflicts with host subnet",
-					fields: common.LogFields{
-						"excludedSubnets":        "10.0.0.0/9,10.128.0.0/9",
-						"serverTunDeviceAddress": "10.0.0.1",
-					},
-				},
-				summary("warning", "10.0.0.0/9,10.128.0.0/9", 0, true),
-			},
-		},
-		{
-			// A host route equal to 10.0.0.0/8 excludes nothing.
+			// A host route equal to 10.0.0.0/8 would exclude everything.
 			name:       "host 10.0.0.0/8",
 			discovered: []string{"10.0.0.0/8"},
 			discovery:  true,
-			available:  allAssignable,
-			want: []logEntry{
-				privateSubnetWarning,
-				summary("info", "", allAssignable, true),
-			},
+			wantError:  "10.0.0.0/8 is also routed through another interface",
 		},
 		{
-			// A host subnet containing 10.0.0.1, which can't be configured,
-			// is still excluded.
 			name:       "host subnet containing 10.0.0.1",
 			configured: []string{"10.20.0.0/16"},
 			discovered: []string{"10.0.0.0/24"},
 			discovery:  true,
-			available:  allAssignable - 65536 - 253,
-			want: []logEntry{
-				{
-					level:   "warning",
-					message: serverAddressWarning.message,
-					fields: common.LogFields{
-						"excludedSubnets":        "10.0.0.0/24,10.20.0.0/16",
-						"serverTunDeviceAddress": "10.0.0.1",
-					},
-				},
-				summary("info", "10.0.0.0/24,10.20.0.0/16", allAssignable-65536-253, true),
-			},
+			wantError:  serverAddressError + "10.0.0.0/24,10.20.0.0/16",
 		},
 		{
-			name:       "host subnet containing 10.0.0.1 only",
-			discovered: []string{"10.0.0.0/24"},
+			// Excluding everything also excludes 10.0.0.1, which is checked
+			// first.
+			name:       "nothing left",
+			discovered: []string{"10.0.0.0/9", "10.128.0.0/9"},
 			discovery:  true,
-			available:  allAssignable - 253,
-			want: []logEntry{
-				serverAddressWarning,
-				summary("info", "10.0.0.0/24", allAssignable-253, true),
-			},
+			wantError:  serverAddressError + "10.0.0.0/9,10.128.0.0/9",
 		},
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			logger := &recordingLogger{}
-			excluded := newServerExcludedIndexes(
+			excluded, err := newServerExcludedIndexes(
 				logger,
 				mustParseSubnets(t, testCase.configured...),
 				mustParseSubnets(t, testCase.discovered...),
 				testCase.discovery)
-			if excluded.available() != testCase.available {
-				t.Errorf("available: got %d, want %d",
-					excluded.available(), testCase.available)
+			if testCase.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), testCase.wantError) {
+					t.Fatalf("error: got %v, want %q", err, testCase.wantError)
+				}
+				if excluded != nil || len(logger.entries) != 0 {
+					t.Errorf("got %v and logs %+v, want neither", excluded, logger.entries)
+				}
+				return
 			}
-			if !reflect.DeepEqual(logger.entries, testCase.want) {
-				t.Errorf("logs:\n got %+v\nwant %+v", logger.entries, testCase.want)
+			if err != nil {
+				t.Fatalf("newServerExcludedIndexes: %v", err)
+			}
+			want := []logEntry{testCase.wantLog}
+			if !reflect.DeepEqual(logger.entries, want) {
+				t.Errorf("logs:\n got %+v\nwant %+v", logger.entries, want)
 			}
 		})
 	}
@@ -794,26 +747,27 @@ func TestExclusionsMakeExcludedIndexes(t *testing.T) {
 func TestExclusionsNewServerValidatesSubnets(t *testing.T) {
 
 	// NewServer rejects invalid configured subnets before NewServerDevice,
-	// so it returns the ValidateExcludedIPv4Subnet error rather than a
+	// so it returns the ValidateExcludedIPv4Subnets error rather than a
 	// device error. Without root, or on platforms without packet tunnel
 	// support, NewServerDevice would fail with a different error.
 	for _, testCase := range []struct {
-		subnet *net.IPNet
-		want   string
+		subnets []*net.IPNet
+		want    string
 	}{
-		{mustParseSubnets(t, "10.0.0.0/24")[0], "contains the server tun device address"},
-		{mustParseSubnets(t, "10.0.0.0/8")[0], "not a smaller subnet"},
-		{mustParseSubnets(t, "192.168.1.0/24")[0], "not a smaller subnet"},
-		{nil, "missing subnet"},
+		{mustParseSubnets(t, "10.0.0.0/24"), "contains the server tun device address"},
+		{mustParseSubnets(t, "10.0.0.0/8"), "not a smaller subnet"},
+		{mustParseSubnets(t, "192.168.1.0/24"), "not a smaller subnet"},
+		{[]*net.IPNet{nil}, "missing subnet"},
+		{mustParseSubnets(t, excludeAllBut(t, "10.0.0.0/13")...), "fewer than"},
 	} {
 		config := &ServerConfig{
 			Logger:                     testutils.NewTestLogger(),
-			ExcludedIPv4Subnets:        []*net.IPNet{testCase.subnet},
+			ExcludedIPv4Subnets:        testCase.subnets,
 			DisableHostSubnetDiscovery: true,
 		}
 		_, err := NewServer(config)
 		if err == nil || !strings.Contains(err.Error(), testCase.want) {
-			t.Errorf("NewServer: %s: got %v, want %q", testCase.subnet, err, testCase.want)
+			t.Errorf("NewServer: %v: got %v, want %q", testCase.subnets, err, testCase.want)
 		}
 	}
 }
@@ -864,5 +818,26 @@ func TestExclusionsValidateExcludedIPv4Subnet(t *testing.T) {
 	}
 	if err := ValidateExcludedIPv4Subnet(nil); err == nil {
 		t.Errorf("nil: no error")
+	}
+
+	// Together, the subnets must also leave at least minAvailableAddresses.
+	// 10.0.0.0/12 has 2^20 - 3 assignable indexes, and 10.255.255.252/30
+	// adds 3.
+	for _, valid := range [][]string{
+		nil,
+		{"10.20.0.0/16", "10.30.4.6/31"},
+		excludeAllBut(t, "10.0.0.0/12", "10.255.255.252/30"),
+	} {
+		if err := ValidateExcludedIPv4Subnets(mustParseSubnets(t, valid...)); err != nil {
+			t.Errorf("%v: %v", valid, err)
+		}
+	}
+	for _, invalid := range [][]string{
+		{"10.20.0.0/16", "10.0.0.0/24"},
+		excludeAllBut(t, "10.0.0.0/12", "10.255.255.252/31"),
+	} {
+		if err := ValidateExcludedIPv4Subnets(mustParseSubnets(t, invalid...)); err == nil {
+			t.Errorf("%v: no error", invalid)
+		}
 	}
 }

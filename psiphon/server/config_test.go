@@ -21,6 +21,7 @@ package server
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -47,5 +48,11 @@ func TestLoadConfigPacketTunnelExcludedIPv4Subnets(t *testing.T) {
 		if _, err := load(invalid); err == nil {
 			t.Errorf("LoadConfig accepted %s", invalid)
 		}
+	}
+
+	// Leaving only 10.0.0.0/13, 2^19 addresses, is too few.
+	_, err = load(`["10.128.0.0/9", "10.64.0.0/10", "10.32.0.0/11", "10.16.0.0/12", "10.8.0.0/13"]`)
+	if err == nil || !strings.Contains(err.Error(), "fewer than") {
+		t.Errorf("LoadConfig: too few addresses left: got %v", err)
 	}
 }

@@ -107,12 +107,19 @@ ServerConfig.ExcludedIPv4Subnets plus, on Linux, subnets discovered from the
 host's routes and interface addresses. ServerConfig.DisableHostSubnetDiscovery
 turns discovery off.
 
-Host configurations that exclusion can't work around are logged as warnings:
-a host route or address prefix equal to 10.0.0.0/8 on another interface,
-which can't be excluded without leaving no addresses; a host subnet
-containing the server tun device address; and excluded subnets that leave
-fewer than minAvailableAddresses (2^20) client addresses. With no addresses
-left, ClientConnected fails for each new packet tunnel client.
+NewServer fails for host configurations that exclusion can't work around:
+
+  - a host route or address prefix equal to 10.0.0.0/8 on another
+    interface, which ties with the tun device's own route and can misroute
+    replies to every client. Excluding it would leave no addresses.
+  - a host subnet containing the server tun device address. Clients aren't
+    affected, since the subnet is excluded, but the host treats 10.0.0.1
+    as its own address, so its own traffic to 10.0.0.1 stays on the host.
+    That can break something on the host, such as a resolver or another
+    service it uses at 10.0.0.1 on that network.
+  - excluded subnets that leave fewer than minAvailableAddresses (2^20)
+    client addresses, which makes reuse of an expired session's address
+    more frequent.
 
 Only IPv4 subnets are excluded. Client IPv6 addresses are in a fixed unique
 local prefix, fd19:ca83:e6d5:1c44::/64, that host networks aren't expected
@@ -127,8 +134,8 @@ ServerConfig.ExcludedIPv4Subnets to exclude them regardless.
 
 TODO: a host subnet that contains the server tun device address 10.0.0.1,
 for example when 10.0.0.1 is the host's default gateway, is excluded, but
-the server address itself is fixed, so the conflict remains; the server logs
-a warning. First try to move the host's private network outside 10.0.0.0/8.
+the server address itself is fixed, so the conflict remains; NewServer
+fails. First try to move the host's private network outside 10.0.0.0/8.
 Where that isn't possible, should the IPv4 address space be configurable,
 for example to 240.0.0.0/8, which has the same number of addresses? The
 other private ranges are smaller, such as 172.16.0.0/12 with 20 bits, and
@@ -288,13 +295,18 @@ type ServerConfig struct {
 	// address range, from which client addresses are not assigned. On
 	// supported platforms, subnets routed through other host interfaces are
 	// discovered at startup and excluded automatically; ExcludedIPv4Subnets
-	// adds to those. NewServer fails if a subnet doesn't pass
-	// ValidateExcludedIPv4Subnet. See the package comment.
+	// adds to those. NewServer fails if the subnets don't pass
+	// ValidateExcludedIPv4Subnets. See the package comment.
 	ExcludedIPv4Subnets []*net.IPNet
 
 	// DisableHostSubnetDiscovery turns off the discovery of host subnets,
 	// so that only ExcludedIPv4Subnets are excluded. It's for hosts where
-	// discovery fails, which stops NewServer, or excludes too much.
+	// discovery fails, or finds a host configuration that exclusion can't
+	// work around; either stops NewServer. With discovery off, host subnets
+	// aren't excluded, and a subnet containing 10.0.0.1 can't be configured,
+	// so on such a host clients may again be assigned addresses whose
+	// replies don't reach them. The fix there is to move the host's private
+	// network outside 10.0.0.0/8.
 	DisableHostSubnetDiscovery bool
 }
 
@@ -324,12 +336,12 @@ type Server struct {
 func NewServer(config *ServerConfig) (*Server, error) {
 
 	// Check the configured subnets before NewServerDevice changes host
-	// network settings, which aren't undone if NewServer then fails.
-	for _, subnet := range config.ExcludedIPv4Subnets {
-		err := ValidateExcludedIPv4Subnet(subnet)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
+	// network settings. Those settings aren't undone if NewServer fails
+	// later, such as in makeExcludedIndexes; a stopped server leaves them
+	// in place too.
+	err := ValidateExcludedIPv4Subnets(config.ExcludedIPv4Subnets)
+	if err != nil {
+		return nil, errors.Trace(err)
 	}
 
 	device, err := NewServerDevice(config)
@@ -1069,8 +1081,9 @@ func (server *Server) allocateIndex(newSession *session) error {
 
 	excluded := server.excludedIndexes
 
-	// With no assignable index, fail without searching. The server logged
-	// a warning at startup; see newServerExcludedIndexes.
+	// With no assignable index, fail without searching. NewServer fails
+	// with fewer than minAvailableAddresses, so this guards against a
+	// change to that check.
 	if excluded.available() == 0 {
 		return errors.TraceNew("no assignable index")
 	}

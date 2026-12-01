@@ -434,14 +434,19 @@ type Config struct {
 
 	// PacketTunnelExcludedIPv4Subnets specifies
 	// tun.ServerConfig.ExcludedIPv4Subnets, in CIDR notation. LoadConfig
-	// fails if an entry is invalid. When the excluded subnets, configured
-	// and discovered, leave few client addresses, psiphond logs a warning
-	// and runs.
+	// fails if the subnets don't pass tun.ValidateExcludedIPv4Subnets.
+	// psiphond also doesn't start when the excluded subnets, configured and
+	// discovered, leave too few client addresses; see the tun package
+	// comment.
 	PacketTunnelExcludedIPv4Subnets []string `json:",omitempty"`
 
 	// PacketTunnelDisableHostSubnetDiscovery sets
 	// tun.ServerConfig.DisableHostSubnetDiscovery. When host subnet discovery
-	// fails, psiphond doesn't start; set this to start without discovery.
+	// fails, or finds a host configuration that exclusion can't work around,
+	// psiphond doesn't start; set this to start without discovery. Without
+	// discovery, host subnets aren't excluded; see
+	// tun.ServerConfig.DisableHostSubnetDiscovery for what that means on a
+	// host whose private network contains 10.0.0.1.
 	PacketTunnelDisableHostSubnetDiscovery bool `json:",omitempty"`
 
 	// PacketTunnelSudoNetworkConfigCommands sets
@@ -810,12 +815,12 @@ func LoadConfig(configJSON []byte) (*Config, error) {
 		if err != nil {
 			return nil, errors.Tracef("invalid PacketTunnelExcludedIPv4Subnets: %w", err)
 		}
-		err = tun.ValidateExcludedIPv4Subnet(subnet)
-		if err != nil {
-			return nil, errors.Tracef("invalid PacketTunnelExcludedIPv4Subnets: %w", err)
-		}
 		config.packetTunnelExcludedIPv4Subnets = append(
 			config.packetTunnelExcludedIPv4Subnets, subnet)
+	}
+	err = tun.ValidateExcludedIPv4Subnets(config.packetTunnelExcludedIPv4Subnets)
+	if err != nil {
+		return nil, errors.Tracef("invalid PacketTunnelExcludedIPv4Subnets: %w", err)
 	}
 
 	if config.InproxyBrokerHTTP2MaxConcurrentStreams < 0 ||

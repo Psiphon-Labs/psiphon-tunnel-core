@@ -3739,10 +3739,9 @@ func (sshClient *sshClient) handleNewPacketTunnelChannel(
 		sshClient.setPacketTunnelChannel(nil)
 
 		// TODO: the client reopens a closed packet tunnel channel at once, so
-		// if ClientConnected keeps failing, as with no address available, each
-		// client reopens it about once per round trip, logging a warning each
-		// time. Released clients do this until upgraded: should the server
-		// delay closing the channel, or reject it when no address is available?
+		// if ClientConnected keeps failing, as when every address is in use,
+		// each client reopens it about once per round trip, with a warning
+		// each time. Should the server delay closing the channel?
 	}
 }
 
