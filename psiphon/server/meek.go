@@ -31,6 +31,8 @@ import (
 	std_errors "errors"
 	"io"
 	"io/ioutil"
+	"iter"
+	"maps"
 	"net"
 	"net/http"
 	"runtime"
@@ -101,6 +103,7 @@ const (
 	MEEK_DEFAULT_POOL_BUFFER_CLIENT_LIMIT            = 32
 	MEEK_ENDPOINT_MAX_REQUEST_PAYLOAD_LENGTH         = 65536
 	MEEK_MAX_SESSION_COUNT                           = 1000000
+	MEEK_REAP_SESSIONS_CHUNK_SIZE                    = 1000
 )
 
 // MeekServer implements the meek protocol, which tunnels TCP traffic (in the case of Psiphon,
@@ -511,10 +514,10 @@ func (server *MeekServer) Run() error {
 	default:
 	}
 
-	// deleteExpiredSessions calls deleteSession which may block waiting
-	// for active request handlers to complete; timely shutdown requires
-	// stopping the listener and closing all existing connections before
-	// awaiting the reaperWaitGroup.
+	// deleteExpiredSessions may block waiting for active request handlers
+	// to complete; timely shutdown requires stopping the listener and
+	// closing all existing connections before awaiting the
+	// reaperWaitGroup.
 
 	server.listener.Close()
 	server.openConns.CloseAll()
@@ -1527,71 +1530,94 @@ func (server *MeekServer) rateLimitWorker() {
 	}
 }
 
-func (server *MeekServer) deleteSession(sessionID string) {
-
-	// Don't obtain the server.sessionsLock write lock until modifying
-	// server.sessions, as session.delete waits for any active request
-	// handler to return. session.delete interrupts in-progress HTTP I/O, so
-	// the wait is expected to be brief; if an interruption fails, it can
-	// last up to MEEK_HTTP_CLIENT_IO_TIMEOUT. Allow new sessions to be
-	// added concurrently.
-	//
-	// Since a lock isn't held for the duration, concurrent calls to
-	// deleteSession with the same sessionID could happen; this is
-	// not expected since only the reaper goroutine calls deleteExpiredSessions
-	// (and in any case concurrent execution of the ok block is not an issue).
-	//
-	// Expiry is re-checked here, as the session may have resumed activity
-	// since the deleteExpiredSessions snapshot was taken. A session that
-	// resumes after this check is still deleted, and its request receives
-	// an error response; a later expiry check would not change that for a
-	// client that has been silent for maxSessionStaleness.
-	server.sessionsLock.RLock()
-	session, ok := server.sessions[sessionID]
-	server.sessionsLock.RUnlock()
-
-	if ok && session.expired() {
-		session.delete(false)
-
-		server.sessionsLock.Lock()
-		delete(server.sessions, sessionID)
-		server.sessionsLock.Unlock()
-	}
-}
-
 func (server *MeekServer) deleteExpiredSessions() {
 
-	// A deleteSession call waits for any active request handler to return,
-	// so grab a snapshot list of expired sessions and do not hold a lock for
-	// the duration of deleteExpiredSessions. This allows new sessions to be
-	// added concurrently.
+	// server.sessions is processed in chunks of
+	// MEEK_REAP_SESSIONS_CHUNK_SIZE sessions, so that server.sessionsLock is
+	// held only briefly, and requests and new sessions are not delayed. For
+	// each chunk:
 	//
-	// New sessions added after the snapshot is taken will be checked for
-	// expiry on subsequent periodic calls to deleteExpiredSessions.
+	// 1. With the read lock held, find the expired sessions.
+	// 2. With no lock held, delete the expired sessions, concurrently, and
+	//    wait for the deletes to complete. session.delete waits for any
+	//    active request handler to return. It interrupts in-progress HTTP
+	//    I/O, so the wait is expected to be brief; if an interruption
+	//    fails, it can last up to MEEK_HTTP_CLIENT_IO_TIMEOUT.
+	// 3. With the write lock held, remove the deleted sessions from
+	//    server.sessions.
 	//
-	// To avoid long delays in releasing resources, individual deletes are
-	// performed concurrently.
+	// As each chunk waits for its deletes to complete, a slow delete delays
+	// the processing of the remaining chunks.
+	//
+	// A pull iterator allows the range over server.sessions to be paused
+	// while the lock is released. As with any range over a map, sessions
+	// removed in the meantime are not returned, and sessions added in the
+	// meantime may or may not be returned; new sessions that are not
+	// returned will be checked for expiry on subsequent periodic calls to
+	// deleteExpiredSessions. server.sessions is accessed only within next,
+	// which is called only with the read lock held.
 
-	server.sessionsLock.RLock()
-	expiredSessionIDs := make([]string, 0)
-	for sessionID, session := range server.sessions {
-		if session.expired() {
-			expiredSessionIDs = append(expiredSessionIDs, sessionID)
-		}
+	type expiredSession struct {
+		sessionID string
+		session   *meekSession
+		deleted   bool
 	}
-	server.sessionsLock.RUnlock()
+	var expiredSessions [MEEK_REAP_SESSIONS_CHUNK_SIZE]expiredSession
+	var deleteWaitGroup sync.WaitGroup
 
 	start := time.Now()
 
-	deleteWaitGroup := new(sync.WaitGroup)
-	for _, sessionID := range expiredSessionIDs {
-		deleteWaitGroup.Add(1)
-		go func(sessionID string) {
-			defer deleteWaitGroup.Done()
-			server.deleteSession(sessionID)
-		}(sessionID)
+	next, stop := iter.Pull2(maps.All(server.sessions))
+	defer stop()
+
+	for done := false; !done; {
+
+		expired := expiredSessions[:0]
+
+		server.sessionsLock.RLock()
+		for i := 0; i < MEEK_REAP_SESSIONS_CHUNK_SIZE; i++ {
+			sessionID, session, ok := next()
+			if !ok {
+				done = true
+				break
+			}
+			if session.expired() {
+				expired = append(expired,
+					expiredSession{sessionID: sessionID, session: session})
+			}
+		}
+		server.sessionsLock.RUnlock()
+
+		if len(expired) == 0 {
+			continue
+		}
+
+		// Expiry is re-checked, as the session may have resumed activity
+		// since it was found to be expired. A session that resumes after
+		// this check is still deleted, and its request receives an error
+		// response; a later expiry check would not change that for a
+		// client that has been silent for maxSessionStaleness.
+
+		for i := range expired {
+			deleteWaitGroup.Add(1)
+			go func(expired *expiredSession) {
+				defer deleteWaitGroup.Done()
+				if expired.session.expired() {
+					expired.session.delete(false)
+					expired.deleted = true
+				}
+			}(&expired[i])
+		}
+		deleteWaitGroup.Wait()
+
+		server.sessionsLock.Lock()
+		for i := range expired {
+			if expired[i].deleted {
+				delete(server.sessions, expired[i].sessionID)
+			}
+		}
+		server.sessionsLock.Unlock()
 	}
-	deleteWaitGroup.Wait()
 
 	log.WithTraceFields(
 		LogFields{"elapsed time": time.Since(start)}).Debug("deleted expired sessions")

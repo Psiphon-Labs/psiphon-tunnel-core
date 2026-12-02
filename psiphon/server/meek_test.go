@@ -1308,6 +1308,170 @@ func newMeekSessionTestSession(server *MeekServer, id string) *meekSession {
 	return session
 }
 
+// newMeekReapTestSessions adds count sessions to server, with IDs made from
+// prefix, and every third session expired. It returns the sessions by ID.
+func newMeekReapTestSessions(
+	server *MeekServer, prefix string, count int) map[string]*meekSession {
+
+	sessions := make(map[string]*meekSession)
+	for i := 0; i < count; i++ {
+		id := fmt.Sprintf("%s-%d", prefix, i)
+
+		// A small response buffer is used, since many sessions are created.
+		session := &meekSession{
+			meekProtocolVersion: MEEK_PROTOCOL_VERSION_2,
+			cachedResponse:      NewCachedResponse(1, server.bufferPool),
+		}
+		session.clientConn = newMeekConn(
+			server, session, nil, &net.TCPAddr{}, MEEK_PROTOCOL_VERSION_2)
+		session.touch()
+		if i%3 == 0 {
+			session.lastActivity.Store(
+				int64(monotime.Now()) -
+					int64(server.maxSessionStaleness+time.Second))
+		}
+		sessions[id] = session
+	}
+	server.sessionsLock.Lock()
+	for id, session := range sessions {
+		server.sessions[id] = session
+	}
+	server.sessionsLock.Unlock()
+	return sessions
+}
+
+// checkMeekReapTestSessions checks that exactly the expired sessions have
+// been deleted and removed from server.sessions.
+func checkMeekReapTestSessions(
+	t *testing.T, server *MeekServer, sessions map[string]*meekSession) {
+
+	t.Helper()
+	for id, session := range sessions {
+		expired := session.expired()
+		server.sessionsLock.RLock()
+		_, present := server.sessions[id]
+		server.sessionsLock.RUnlock()
+		session.requestMutex.Lock()
+		deleted := session.deleted
+		session.requestMutex.Unlock()
+		if present == expired || deleted != expired {
+			t.Fatalf(
+				"unexpected session state: expired %v, present %v, deleted %v",
+				expired, present, deleted)
+		}
+	}
+}
+
+func TestMeekDeleteExpiredSessionsChunks(t *testing.T) {
+
+	// There are more sessions than one chunk, and sessions are added and
+	// looked up while deleteExpiredSessions runs, between its chunks.
+
+	server := newMeekSessionTestServer()
+	sessions := newMeekReapTestSessions(
+		server, "session", 3*MEEK_REAP_SESSIONS_CHUNK_SIZE+123)
+
+	stop := make(chan struct{})
+	var added atomic.Int32
+	var waitGroup sync.WaitGroup
+	waitGroup.Add(2)
+	go func() {
+		defer waitGroup.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			newMeekSessionTestSession(server, fmt.Sprintf("added-%d", i))
+			added.Add(1)
+		}
+	}()
+	go func() {
+		defer waitGroup.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			id := fmt.Sprintf("session-%d", (i%len(sessions))|1)
+			server.sessionsLock.RLock()
+			_ = server.sessions[id]
+			server.sessionsLock.RUnlock()
+		}
+	}()
+
+	// Run more than one pass, so that passes start with sessions that were
+	// added during an earlier pass.
+	for i := 0; i < 3; i++ {
+		server.deleteExpiredSessions()
+	}
+	close(stop)
+	waitGroup.Wait()
+
+	checkMeekReapTestSessions(t, server, sessions)
+
+	// Sessions added during the passes are not expired, and are retained.
+	expectedCount := int(added.Load())
+	for _, session := range sessions {
+		if !session.expired() {
+			expectedCount += 1
+		}
+	}
+	server.sessionsLock.RLock()
+	count := len(server.sessions)
+	server.sessionsLock.RUnlock()
+	if count != expectedCount {
+		t.Fatalf("unexpected session count: %d, expected %d", count, expectedCount)
+	}
+}
+
+func TestMeekDeleteExpiredSessionsSlowDelete(t *testing.T) {
+
+	// One expired session has an active request handler, which holds its
+	// session.lock, so its delete blocks. deleteExpiredSessions does not
+	// complete until that delete does, and then no expired session has
+	// been skipped.
+
+	server := newMeekSessionTestServer()
+	sessions := newMeekReapTestSessions(
+		server, "session", 2*MEEK_REAP_SESSIONS_CHUNK_SIZE+1)
+
+	slowSession := sessions["session-0"]
+	if !slowSession.expired() {
+		t.Fatal("unexpected unexpired session")
+	}
+	slowSession.lock.Lock()
+
+	done := make(chan struct{})
+	go func() {
+		server.deleteExpiredSessions()
+		close(done)
+	}()
+
+	// session.delete closes clientConn, which closes closeBroadcast,
+	// before it waits for session.lock.
+	waitForMeekSessionTest(
+		t, slowSession.clientConn.closeBroadcast, "slow delete start")
+	select {
+	case <-done:
+		t.Fatal("deleteExpiredSessions completed before slow delete")
+	case <-time.After(100 * time.Millisecond):
+	}
+	server.sessionsLock.RLock()
+	_, present := server.sessions["session-0"]
+	server.sessionsLock.RUnlock()
+	if !present {
+		t.Fatal("session removed before its delete completed")
+	}
+
+	slowSession.lock.Unlock()
+	waitForMeekSessionTest(t, done, "session reaping")
+
+	checkMeekReapTestSessions(t, server, sessions)
+}
+
 func waitForMeekSessionTest(t *testing.T, done <-chan struct{}, operation string) {
 	t.Helper()
 	select {
