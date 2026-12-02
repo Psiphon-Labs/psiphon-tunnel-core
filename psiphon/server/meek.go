@@ -1540,14 +1540,14 @@ func (server *MeekServer) deleteExpiredSessions() {
 	// To avoid long delays in releasing resources, individual deletes are
 	// performed concurrently.
 
-	server.sessionsLock.Lock()
+	server.sessionsLock.RLock()
 	expiredSessionIDs := make([]string, 0)
 	for sessionID, session := range server.sessions {
 		if session.expired() {
 			expiredSessionIDs = append(expiredSessionIDs, sessionID)
 		}
 	}
-	server.sessionsLock.Unlock()
+	server.sessionsLock.RUnlock()
 
 	start := time.Now()
 
