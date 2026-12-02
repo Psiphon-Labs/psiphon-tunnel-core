@@ -21,6 +21,7 @@ package tun
 
 import (
 	"bytes"
+	std_errors "errors"
 	"fmt"
 	"net"
 	"slices"
@@ -347,15 +348,16 @@ func makeExcludedIndexes(
 	return excluded, nil
 }
 
-// discoveryErrorSuffix ends each newServerExcludedIndexes error. psiphond
-// sets DisableHostSubnetDiscovery with PacketTunnelDisableHostSubnetDiscovery.
-const discoveryErrorSuffix = " (found by host subnet discovery; " +
-	"DisableHostSubnetDiscovery turns it off)"
+// ErrHostSubnetDiscovery is wrapped by the NewServer errors for host
+// configurations, found by host subnet discovery, that exclusion can't
+// work around. With ServerConfig.DisableHostSubnetDiscovery set, NewServer
+// doesn't return them.
+var ErrHostSubnetDiscovery = std_errors.New("found by host subnet discovery")
 
 // newServerExcludedIndexes returns the excluded indexes for the configured
 // and discovered host subnets, and logs them. It returns an error for host
 // configurations that exclusion can't work around; see the package
-// comment. Each error names DisableHostSubnetDiscovery, since discovered
+// comment. Each error wraps ErrHostSubnetDiscovery, since discovered
 // subnets cause it. hostSubnetDiscovery is logged, and is whether
 // discovery ran.
 func newServerExcludedIndexes(
@@ -378,8 +380,8 @@ func newServerExcludedIndexes(
 	// privateSubnetIPv4; see ValidateExcludedIPv4Subnet.
 	if containsPrivateSubnetIPv4(hostSubnets) {
 		return nil, errors.Tracef(
-			"%s is also routed through another interface%s",
-			privateSubnetIPv4, discoveryErrorSuffix)
+			"%s is also routed through another interface: %w",
+			privateSubnetIPv4, ErrHostSubnetDiscovery)
 	}
 
 	// A host subnet that contains the server tun device address, 10.0.0.1,
@@ -397,8 +399,8 @@ func newServerExcludedIndexes(
 	serverIndex := int32(serverIPv4[1])<<16 | int32(serverIPv4[2])<<8 | int32(serverIPv4[3])
 	if excluded.contains(serverIndex) {
 		return nil, errors.Tracef(
-			"server tun device address %s is in a host subnet: %s%s",
-			serverIP, excluded, discoveryErrorSuffix)
+			"server tun device address %s is in a host subnet: %s: %w",
+			serverIP, excluded, ErrHostSubnetDiscovery)
 	}
 
 	// See minAvailableAddresses. NewServer has already checked that the
@@ -407,9 +409,9 @@ func newServerExcludedIndexes(
 	availableAddresses := excluded.available()
 	if availableAddresses < minAvailableAddresses {
 		return nil, errors.Tracef(
-			"excluded subnets leave %d client addresses, fewer than %d: %s%s",
+			"excluded subnets leave %d client addresses, fewer than %d: %s: %w",
 			availableAddresses, minAvailableAddresses, excluded,
-			discoveryErrorSuffix)
+			ErrHostSubnetDiscovery)
 	}
 
 	logger.WithTraceFields(

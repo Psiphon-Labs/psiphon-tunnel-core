@@ -20,6 +20,7 @@
 package tun
 
 import (
+	std_errors "errors"
 	"fmt"
 	"net"
 	"reflect"
@@ -704,6 +705,9 @@ func TestExclusionsNewServerExcludedIndexes(t *testing.T) {
 			if testCase.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), testCase.wantError) {
 					t.Fatalf("error: got %v, want %q", err, testCase.wantError)
+				}
+				if !std_errors.Is(err, ErrHostSubnetDiscovery) {
+					t.Errorf("error: got %v, want it to wrap ErrHostSubnetDiscovery", err)
 				}
 				if excluded != nil || len(logger.entries) != 0 {
 					t.Errorf("got %v and logs %+v, want neither", excluded, logger.entries)
