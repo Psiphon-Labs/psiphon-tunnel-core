@@ -2713,7 +2713,34 @@ func (controller *Controller) launchEstablishing() {
 	// the middle of an establishment run, won't be fetched. A user-initiated
 	// stop/start toggle will work around this.
 
+	// initialNetworkWaitDuration is the time spent waiting for network
+	// connectivity before the tactics wait. It's passed to
+	// establishCandidateGenerator, which excludes it from the reported
+	// tunnel establishment duration.
+	var initialNetworkWaitDuration time.Duration
+
 	if !controller.config.DisableTactics {
+
+		// Wait for network connectivity before GetTactics checks for stored
+		// tactics, so that the check uses the network ID of the restored
+		// network and not a placeholder, such as "UNKNOWN", with no stored
+		// tactics record. Waiting here also keeps TacticsWaitPeriod from
+		// elapsing while there is no network, and the wait is excluded from
+		// the reported tunnel establishment duration.
+		//
+		// Limitation: the server entries reporter is signaled below, after
+		// this wait, so AvailableEgressRegions and CandidateServers are not
+		// reported while there is no network. This delays the first report
+		// when the client is started with no network.
+
+		networkWaitStartTime := time.Now()
+		if !WaitForNetworkConnectivity(
+			controller.establishCtx,
+			controller.config.NetworkConnectivityChecker,
+			nil) {
+			return
+		}
+		initialNetworkWaitDuration = time.Since(networkWaitStartTime)
 
 		timeout := controller.config.GetParameters().Get().Duration(
 			parameters.TacticsWaitPeriod)
@@ -2949,7 +2976,7 @@ func (controller *Controller) launchEstablishing() {
 	}
 
 	controller.establishWaitGroup.Add(1)
-	go controller.establishCandidateGenerator()
+	go controller.establishCandidateGenerator(initialNetworkWaitDuration)
 }
 
 func (controller *Controller) getConnectionWorkerPoolSize(
@@ -3204,14 +3231,19 @@ func (controller *Controller) updateServerEntryIterationResetMetrics(movedToFron
 // establishCandidateGenerator populates the candidate queue with server entries
 // from the data store. Server entries are iterated in rank order, so that promoted
 // servers with higher rank are priority candidates.
-func (controller *Controller) establishCandidateGenerator() {
+//
+// initialNetworkWaitDuration is the time launchEstablishing spent waiting for
+// network connectivity before starting establishCandidateGenerator.
+func (controller *Controller) establishCandidateGenerator(
+	initialNetworkWaitDuration time.Duration) {
+
 	defer controller.establishWaitGroup.Done()
 	defer close(controller.candidateServerEntries)
 
-	// networkWaitDuration is the elapsed time spent waiting
-	// for network connectivity. This duration will be excluded
-	// from reported tunnel establishment duration.
-	var totalNetworkWaitDuration time.Duration
+	// totalNetworkWaitDuration is the elapsed time spent waiting
+	// for network connectivity, including in launchEstablishing. This
+	// duration will be excluded from reported tunnel establishment duration.
+	totalNetworkWaitDuration := initialNetworkWaitDuration
 
 	applyServerAffinity, iterator, err := NewServerEntryIterator(
 		controller.establishCtx, controller.config)
