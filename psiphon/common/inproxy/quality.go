@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -259,8 +260,12 @@ func (q *ProxyQualityState) Matched(proxyID ID, proxyASN string) {
 
 		// The sum is positive, and so distinct from 0, which means no
 		// pending failed match.
-		entry.pendingFailedMatchDeadline =
-			q.monotonicNow() + int64(q.pendingFailedMatchDeadline)
+		now := q.monotonicNow()
+		deadline := now + int64(q.pendingFailedMatchDeadline)
+		if deadline < now {
+			deadline = math.MaxInt64
+		}
+		entry.pendingFailedMatchDeadline = deadline
 	}
 }
 

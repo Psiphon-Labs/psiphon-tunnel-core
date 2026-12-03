@@ -21,6 +21,7 @@ package inproxy
 
 import (
 	"fmt"
+	"math"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -239,6 +240,19 @@ func TestProxyQualityPendingFailedMatch(t *testing.T) {
 		if q.HasQuality(proxyID, proxyASN, "") {
 			t.Fatal("failed match not counted after deadline was set")
 		}
+		q.AddQuality(proxyKey, ProxyQualityASNCounts{clientASN1: 1})
+
+		// A very large deadline does not overflow, and is not counted.
+
+		q.SetParameters(
+			24*time.Hour, time.Duration(math.MaxInt64), failedMatchThreshold)
+		q.Matched(proxyID, proxyASN)
+		time.Sleep(time.Hour)
+		if !q.HasQuality(proxyID, proxyASN, "") || failedMatchCount() != 0 {
+			t.Fatal("failed match counted with very large deadline")
+		}
+		q.SetParameters(
+			24*time.Hour, pendingFailedMatchDeadline, failedMatchThreshold)
 		q.AddQuality(proxyKey, ProxyQualityASNCounts{clientASN1: 1})
 
 		// Flush clears pending failed matches along with quality.

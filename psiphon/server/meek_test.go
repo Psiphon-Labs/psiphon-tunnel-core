@@ -1105,7 +1105,6 @@ func runTestMeekAccessControl(t *testing.T, rateLimit, restrictProvider, missing
 			MeekRateLimiterThresholdSeconds:              attempts,
 			MeekRateLimiterTunnelProtocols:               meekRateLimiterTunnelProtocols,
 			MeekRateLimiterGarbageCollectionTriggerCount: 1,
-			MeekRateLimiterReapHistoryFrequencySeconds:   1,
 		},
 	}
 	mockSupport.GeoIPService, _ = NewGeoIPService([]string{})
@@ -1359,6 +1358,30 @@ func checkMeekReapTestSessions(
 				"unexpected session state: expired %v, present %v, deleted %v",
 				expired, present, deleted)
 		}
+	}
+}
+
+func TestMeekSessionDeleteIfExpired(t *testing.T) {
+
+	server := newMeekSessionTestServer()
+	session := newMeekSessionTestSession(server, "session")
+
+	isDeleted := func() bool {
+		session.requestMutex.Lock()
+		defer session.requestMutex.Unlock()
+		return session.deleted
+	}
+
+	// A session that has resumed activity, and so is not expired, is not
+	// deleted.
+	if session.deleteIfExpired() || isDeleted() {
+		t.Fatal("unexpired session was deleted")
+	}
+
+	session.lastActivity.Store(
+		int64(monotime.Now()) - int64(server.maxSessionStaleness+time.Second))
+	if !session.deleteIfExpired() || !isDeleted() {
+		t.Fatal("expired session was not deleted")
 	}
 }
 

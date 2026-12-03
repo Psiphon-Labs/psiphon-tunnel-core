@@ -1147,3 +1147,60 @@ func TestLRUCacheExpirationHasNoMonotonicReading(t *testing.T) {
 		t.Fatalf("unexpected time remaining: %v", remaining)
 	}
 }
+
+func TestLRUCacheReplaceExpiredNotifies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		type event struct {
+			key    string
+			value  int
+			reason EvictionReason
+		}
+		events := make(chan event, 4)
+		c := NewLRUCache(LRUCacheConfig[string, int]{
+			OnEvicted: func(key string, value int, reason EvictionReason) {
+				events <- event{key, value, reason}
+			},
+		})
+
+		c.Set("set", 1, time.Minute)
+		c.Set("add", 2, time.Minute)
+		c.Set("unexpired", 3, time.Hour)
+
+		// Stop the timer, so that the expired entries are still stored
+		// when they are replaced.
+		c.mutex.Lock()
+		c.timer.Stop()
+		c.mutex.Unlock()
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if c.EstimatedSize() != 3 {
+			t.Fatalf("unexpected size: %d", c.EstimatedSize())
+		}
+
+		// Set and Add each report the expired entry that they replace.
+		// Replacing an unexpired entry is not reported.
+		c.Set("set", 4, NoExpiration)
+		if value, added := c.Add("add", 5, NoExpiration); !added || value != 5 {
+			t.Fatal("Add did not replace an expired entry")
+		}
+		c.Set("unexpired", 6, NoExpiration)
+		synctest.Wait()
+
+		expected := []event{{"set", 1, Expired}, {"add", 2, Expired}}
+		for _, e := range expected {
+			select {
+			case actual := <-events:
+				if actual != e {
+					t.Fatalf("unexpected notification: %+v", actual)
+				}
+			default:
+				t.Fatalf("missing notification: %+v", e)
+			}
+		}
+		select {
+		case actual := <-events:
+			t.Fatalf("unexpected notification: %+v", actual)
+		default:
+		}
+	})
+}

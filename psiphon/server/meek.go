@@ -228,7 +228,7 @@ func NewMeekServer(
 		bufferPoolClientLimit = support.Config.MeekCachedResponsePoolBufferClientLimit
 	}
 
-	_, thresholdSeconds, _, _, _, _, _, _, _, maxEntries :=
+	_, thresholdSeconds, _, _, _, _, _, _, maxEntries :=
 		support.TrafficRulesSet.GetMeekRateLimiterConfig()
 
 	rateLimitHistory := lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, *rate.Limiter]{
@@ -1432,7 +1432,7 @@ func (server *MeekServer) rateLimit(
 		ISPs,
 		ASNs,
 		cities,
-		GCTriggerCount, _, _ :=
+		GCTriggerCount, _ :=
 		server.support.TrafficRulesSet.GetMeekRateLimiterConfig()
 
 	if historySize == 0 {
@@ -1602,10 +1602,7 @@ func (server *MeekServer) deleteExpiredSessions() {
 			deleteWaitGroup.Add(1)
 			go func(expired *expiredSession) {
 				defer deleteWaitGroup.Done()
-				if expired.session.expired() {
-					expired.session.delete(false)
-					expired.deleted = true
-				}
+				expired.deleted = expired.session.deleteIfExpired()
 			}(&expired[i])
 		}
 		deleteWaitGroup.Wait()
@@ -2481,6 +2478,16 @@ func (session *meekSession) expired() bool {
 	lastActivity := monotime.Time(session.lastActivity.Load())
 	return monotime.Since(lastActivity) >
 		session.clientConn.meekServer.maxSessionStaleness
+}
+
+// deleteIfExpired deletes the session if it is expired, and returns whether
+// the session was deleted. See deleteExpiredSessions.
+func (session *meekSession) deleteIfExpired() bool {
+	if !session.expired() {
+		return false
+	}
+	session.delete(false)
+	return true
 }
 
 // delete releases all resources allocated by a session.

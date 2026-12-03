@@ -4861,7 +4861,6 @@ func paveTrafficRulesFile(
             "MeekRateLimiterHistorySize" : 10,
             "MeekRateLimiterThresholdSeconds" : 1,
             "MeekRateLimiterGarbageCollectionTriggerCount" : 1,
-            "MeekRateLimiterReapHistoryFrequencySeconds" : 1,
             "MeekRateLimiterRegions" : []
         },
         "FilteredRules" : [

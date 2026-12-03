@@ -55,9 +55,9 @@ const (
 	NoExpiration time.Duration = -1
 )
 
-// lruMaxEntriesPassed is the maximum number of read entries that the hand
-// passes in one write; see LRUCache. It bounds the time that one write holds
-// LRUCache.mutex.
+// lruMaxEntriesPassed is the maximum number of entries that one write passes
+// over, because they have been read, before it evicts an entry; see
+// LRUCache. It bounds the time that one write holds LRUCache.mutex.
 const lruMaxEntriesPassed = 1024
 
 // EvictionReason identifies why an entry was automatically removed.
@@ -145,15 +145,23 @@ type LRUCacheConfig[K comparable, V any] struct {
 // stopping or resetting it would add work to every such delete or
 // replacement.
 type LRUCache[K comparable, V any] struct {
+
+	// The following fields are set by NewLRUCache and not reassigned.
 	clock      lruClock
 	defaultTTL time.Duration
 	maxEntries int
 	onEvicted  func(key K, value V, reason EvictionReason)
 
-	// entries maps K to *lruEntry[K, V]. Reads do not lock mutex.
+	// expireFunc calls expire. It holds only a weak pointer to the cache,
+	// so that a pending timer does not keep the cache reachable.
+	expireFunc func()
+
+	// entries maps K to *lruEntry[K, V]. Reads do not lock mutex. entries
+	// and count are modified only with mutex locked.
 	entries sync.Map
 	count   atomic.Int64
 
+	// mutex guards all the following fields.
 	mutex sync.Mutex
 
 	// hand is the oldest entry in the ring, which is the next entry to
@@ -169,10 +177,6 @@ type LRUCache[K comparable, V any] struct {
 	// entries, and may be pending when it has none; see LRUCache.
 	timer  *time.Timer
 	wakeAt int64
-
-	// expireFunc calls expire. It holds only a weak pointer to the cache,
-	// so that a pending timer does not keep the cache reachable.
-	expireFunc func()
 
 	// pendingEvictions are the OnEvicted calls not yet made. notifying is
 	// set while a goroutine is running notify.
