@@ -584,6 +584,18 @@ type Config struct {
 	// when running an in-proxy broker.
 	InproxyBrokerServerEntrySignaturePublicKey string `json:",omitempty"`
 
+	// InproxyBrokerPendingSessionsMaxSize, and the following session
+	// parameters, specify the sizes and TTLs of the broker's session
+	// caches. Sessions with in-proxy and DSL clients, and sessions with
+	// proxies and servers, are cached separately, as are sessions that are
+	// not yet established. When 0, defaults are used. These parameters are
+	// not applied upon hot reload.
+	InproxyBrokerPendingSessionsMaxSize        int `json:",omitempty"`
+	InproxyBrokerClientSessionsMaxSize         int `json:",omitempty"`
+	InproxyBrokerClientSessionsTTLSeconds      int `json:",omitempty"`
+	InproxyBrokerProxyServerSessionsMaxSize    int `json:",omitempty"`
+	InproxyBrokerProxyServerSessionsTTLSeconds int `json:",omitempty"`
+
 	// InproxyBrokerAllowCommonASNMatching overrides the default broker
 	// matching behavior which doesn't match non-personal in-proxy clients
 	// and proxies from the same ASN. This parameter is for testing only.

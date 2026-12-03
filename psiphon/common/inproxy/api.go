@@ -545,11 +545,14 @@ type ClientDSLResponse struct {
 	ResponsePayload []byte `cbor:"1,keyasint,omitempty"`
 }
 
-// ProxyQualityKey is the key that proxy quality is indexed on a proxy ID and
-// a proxy ASN. Quality is tracked at a fine-grained level, with the proxy ID
-// representing, typically, an individual device, and the proxy ASN
-// representing the network the device used at the time a quality tunnel was
-// reported.
+// ProxyQualityKey is the key that proxy quality is indexed on, a proxy ID
+// and a proxy ASN.
+//
+// Note: the server reports quality with the proxy ASN it observes for the
+// proxy's connection to the server, and the broker looks up quality with
+// the proxy ASN it observes for the proxy's announcement. A proxy observed
+// in different ASNs by the server and the broker will not be found to have
+// quality. It is not known whether this occurs in practice.
 type ProxyQualityKey [36]byte
 
 // MakeProxyQualityKey creates a ProxyQualityKey using the given proxy ID and
