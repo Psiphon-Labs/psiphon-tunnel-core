@@ -3738,6 +3738,11 @@ func (sshClient *sshClient) handleNewPacketTunnelChannel(
 	if err != nil {
 		log.WithTraceFields(LogFields{"error": err}).Warning("start packet tunnel client failed")
 		sshClient.setPacketTunnelChannel(nil)
+
+		// TODO: the client reopens a closed packet tunnel channel at once, so
+		// if ClientConnected keeps failing, as when every address is in use,
+		// each client reopens it about once per round trip, with a warning
+		// each time. Should the server delay closing the channel?
 	}
 }
 
