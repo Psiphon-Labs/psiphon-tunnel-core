@@ -21,12 +21,13 @@ package inproxy
 
 import (
 	"fmt"
+	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/internal/testutils"
-	lrucache "github.com/cognusion/go-cache-lru"
 )
 
 func TestProxyQualityState(t *testing.T) {
@@ -43,6 +44,229 @@ func TestProxyQualityReporter(t *testing.T) {
 	}
 }
 
+func TestProxyQualityMatchPreservesDeadline(t *testing.T) {
+	q := NewProxyQuality()
+	proxyID, err := MakeID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyASN := "65537"
+	proxyKey := MakeProxyQualityKey(proxyID, proxyASN)
+	q.AddQuality(proxyKey, ProxyQualityASNCounts{"65538": 1})
+	q.Matched(proxyID, proxyASN)
+	original := testPendingFailedMatchDeadline(t, q, proxyKey)
+	if original == 0 {
+		t.Fatal("missing pending match deadline")
+	}
+	q.SetParameters(time.Hour, time.Hour, 1)
+	q.Matched(proxyID, proxyASN)
+	if testPendingFailedMatchDeadline(t, q, proxyKey) != original {
+		t.Fatal("matching again changed the pending deadline")
+	}
+	q.AddQuality(proxyKey, ProxyQualityASNCounts{"65538": 1})
+	if testPendingFailedMatchDeadline(t, q, proxyKey) != 0 {
+		t.Fatal("quality did not cancel the pending failure")
+	}
+}
+
+// testPendingFailedMatchDeadline returns the pending failed match deadline
+// for the proxy, which must have a quality entry.
+func testPendingFailedMatchDeadline(
+	t *testing.T, q *ProxyQualityState, proxyKey ProxyQualityKey) int64 {
+
+	t.Helper()
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	entry, ok := q.entries.Get(string(proxyKey[:]))
+	if !ok {
+		t.Fatal("missing quality entry")
+	}
+	return entry.pendingFailedMatchDeadline
+}
+
+func TestProxyQualityFrequentMatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+
+		// A proxy with quality stops producing quality tunnels, and is
+		// matched again soon after each failed match deadline passes, with
+		// no other calls in between. Each match is counted as failed, and
+		// quality is removed once the threshold is reached.
+
+		const failedMatchThreshold = 10
+		pendingFailedMatchDeadline := 5 * time.Minute
+
+		q := NewProxyQuality()
+		q.SetParameters(
+			24*time.Hour, pendingFailedMatchDeadline, failedMatchThreshold)
+
+		proxyID, err := MakeID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxyASN := "65537"
+		proxyKey := MakeProxyQualityKey(proxyID, proxyASN)
+		q.AddQuality(proxyKey, ProxyQualityASNCounts{"65538": 1})
+
+		for i := range failedMatchThreshold {
+			if !q.HasQuality(proxyID, proxyASN, "") {
+				t.Fatalf("quality removed after %d failed matches", i)
+			}
+			q.Matched(proxyID, proxyASN)
+
+			// More matches before the deadline are not counted separately.
+			time.Sleep(pendingFailedMatchDeadline / 2)
+			q.Matched(proxyID, proxyASN)
+			time.Sleep(pendingFailedMatchDeadline/2 + time.Second)
+		}
+
+		// The last deadline is counted by the next call for the proxy.
+		q.Matched(proxyID, proxyASN)
+		if q.HasQuality(proxyID, proxyASN, "") {
+			t.Fatal("quality not removed at failed match threshold")
+		}
+	})
+}
+
+func TestProxyQualityPendingFailedMatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+
+		const failedMatchThreshold = 2
+		pendingFailedMatchDeadline := 5 * time.Minute
+
+		q := NewProxyQuality()
+		q.SetParameters(
+			24*time.Hour, pendingFailedMatchDeadline, failedMatchThreshold)
+
+		proxyID, err := MakeID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxyASN := "65537"
+		clientASN1 := "65538"
+		clientASN2 := "65539"
+		proxyKey := MakeProxyQualityKey(proxyID, proxyASN)
+
+		failedMatchCount := func() int {
+			t.Helper()
+			q.mutex.Lock()
+			defer q.mutex.Unlock()
+			entry, ok := q.entries.Get(string(proxyKey[:]))
+			if !ok {
+				t.Fatal("missing quality entry")
+			}
+			return entry.failedMatchCount
+		}
+
+		// Matched for a proxy with no quality entry does nothing.
+
+		q.Matched(proxyID, proxyASN)
+		if q.HasQuality(proxyID, proxyASN, "") {
+			t.Fatal("unexpected quality")
+		}
+
+		// A deadline that has not passed is not counted.
+
+		q.AddQuality(proxyKey, ProxyQualityASNCounts{clientASN1: 1})
+		q.Matched(proxyID, proxyASN)
+		time.Sleep(pendingFailedMatchDeadline - time.Second)
+		if !q.HasQuality(proxyID, proxyASN, "") || failedMatchCount() != 0 {
+			t.Fatal("failed match counted before deadline")
+		}
+
+		// A deadline that has passed is counted once, by HasQuality.
+
+		time.Sleep(2 * time.Second)
+		if !q.HasQuality(proxyID, proxyASN, "") || failedMatchCount() != 1 {
+			t.Fatal("failed match not counted after deadline")
+		}
+		if !q.HasQuality(proxyID, proxyASN, "") || failedMatchCount() != 1 {
+			t.Fatal("failed match counted twice")
+		}
+
+		// AddQuality before the deadline resets the count and clears the
+		// pending failed match.
+
+		q.Matched(proxyID, proxyASN)
+		q.AddQuality(proxyKey, ProxyQualityASNCounts{clientASN1: 1})
+		time.Sleep(2 * pendingFailedMatchDeadline)
+		if !q.HasQuality(proxyID, proxyASN, "") || failedMatchCount() != 0 {
+			t.Fatal("quality did not cancel the pending failed match")
+		}
+
+		// AddQuality after a deadline that reaches the threshold starts a
+		// new quality entry, without the earlier client ASN counts.
+
+		for range failedMatchThreshold - 1 {
+			q.Matched(proxyID, proxyASN)
+			time.Sleep(pendingFailedMatchDeadline + time.Second)
+		}
+		q.Matched(proxyID, proxyASN)
+		if failedMatchCount() != failedMatchThreshold-1 {
+			t.Fatal("unexpected failed match count")
+		}
+		time.Sleep(pendingFailedMatchDeadline + time.Second)
+		q.AddQuality(proxyKey, ProxyQualityASNCounts{clientASN2: 1})
+		if !q.HasQuality(proxyID, proxyASN, clientASN2) ||
+			q.HasQuality(proxyID, proxyASN, clientASN1) ||
+			failedMatchCount() != 0 {
+			t.Fatal("unexpected quality after threshold and new quality")
+		}
+
+		// With a zero deadline, matches are not counted as failed. A
+		// pending failed match started before the deadline was set to zero
+		// is still counted.
+
+		q.Matched(proxyID, proxyASN)
+		q.SetParameters(24*time.Hour, 0, failedMatchThreshold)
+		time.Sleep(pendingFailedMatchDeadline + time.Second)
+		for range 10 * failedMatchThreshold {
+			q.Matched(proxyID, proxyASN)
+			time.Sleep(time.Hour)
+			if !q.HasQuality(proxyID, proxyASN, "") {
+				t.Fatal("failed match counted with zero deadline")
+			}
+		}
+		if failedMatchCount() != 1 ||
+			testPendingFailedMatchDeadline(t, q, proxyKey) != 0 {
+			t.Fatal("unexpected state with zero deadline")
+		}
+
+		// Counting starts again once the deadline is set.
+
+		q.SetParameters(
+			24*time.Hour, pendingFailedMatchDeadline, failedMatchThreshold)
+		q.Matched(proxyID, proxyASN)
+		time.Sleep(pendingFailedMatchDeadline + time.Second)
+		if q.HasQuality(proxyID, proxyASN, "") {
+			t.Fatal("failed match not counted after deadline was set")
+		}
+		q.AddQuality(proxyKey, ProxyQualityASNCounts{clientASN1: 1})
+
+		// A very large deadline does not overflow, and is not counted.
+
+		q.SetParameters(
+			24*time.Hour, time.Duration(math.MaxInt64), failedMatchThreshold)
+		q.Matched(proxyID, proxyASN)
+		time.Sleep(time.Hour)
+		if !q.HasQuality(proxyID, proxyASN, "") || failedMatchCount() != 0 {
+			t.Fatal("failed match counted with very large deadline")
+		}
+		q.SetParameters(
+			24*time.Hour, pendingFailedMatchDeadline, failedMatchThreshold)
+		q.AddQuality(proxyKey, ProxyQualityASNCounts{clientASN1: 1})
+
+		// Flush clears pending failed matches along with quality.
+
+		q.Matched(proxyID, proxyASN)
+		q.Flush()
+		q.AddQuality(proxyKey, ProxyQualityASNCounts{clientASN1: 1})
+		time.Sleep(2 * pendingFailedMatchDeadline)
+		if !q.HasQuality(proxyID, proxyASN, "") || failedMatchCount() != 0 {
+			t.Fatal("pending failed match not cleared by Flush")
+		}
+	})
+}
+
 func runTestProxyQualityState() error {
 
 	qualityTTL := 100 * time.Millisecond
@@ -50,11 +274,6 @@ func runTestProxyQualityState() error {
 	failedMatchThreshold := 3
 
 	q := NewProxyQuality()
-
-	// Substitute a cache with a much shorter janitor interval, to ensure
-	// evictions happen within the artificially short test intervals.
-	q.pendingFailedMatches = lrucache.NewWithLRU(0, 1*time.Millisecond, proxyQualityMaxPendingFailedMatches)
-	q.pendingFailedMatches.OnEvicted(q.addFailedMatch)
 
 	q.SetParameters(
 		qualityTTL, pendingFailedMatchDeadline, failedMatchThreshold)
@@ -120,7 +339,7 @@ func runTestProxyQualityState() error {
 
 		q.Matched(proxyID, testProxyASN)
 
-		time.Sleep(pendingFailedMatchDeadline + 10*time.Millisecond)
+		time.Sleep(pendingFailedMatchDeadline + 1*time.Millisecond)
 
 		expectQuality := i < failedMatchThreshold-1
 

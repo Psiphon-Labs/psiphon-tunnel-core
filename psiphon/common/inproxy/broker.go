@@ -32,10 +32,10 @@ import (
 
 	"github.com/Psiphon-Labs/consistent"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
+	lrucache "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/cache"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/protocol"
 	"github.com/cespare/xxhash"
-	lrucache "github.com/cognusion/go-cache-lru"
 	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/time/rate"
 )
@@ -56,8 +56,7 @@ const (
 	brokerPendingServerReportsMaxSize = 100000
 	brokerMetricName                  = "inproxy_broker"
 
-	brokerRateLimiterReapHistoryFrequencySeconds = 300
-	brokerRateLimiterMaxCacheEntries             = 1000000
+	brokerRateLimiterMaxCacheEntries = 1000000
 )
 
 // LookupGeoIP is a callback for providing GeoIP lookup service.
@@ -99,7 +98,7 @@ type Broker struct {
 	initiatorSessions       *InitiatorSessions
 	responderSessions       *ResponderSessions
 	matcher                 *Matcher
-	pendingServerReports    *lrucache.Cache
+	pendingServerReports    *lrucache.LRUCache[string, *pendingServerReport]
 	proxyQualityState       *ProxyQualityState
 	knownServerInitiatorIDs sync.Map
 
@@ -117,7 +116,7 @@ type Broker struct {
 	enableProxyQualityMutex sync.Mutex
 	enableProxyQuality      atomic.Bool
 
-	dslRequestRateLimiters    *lrucache.Cache
+	dslRequestRateLimiters    *lrucache.LRUCache[string, *rate.Limiter]
 	dslRequestRateLimitParams atomic.Value
 }
 
@@ -264,6 +263,16 @@ type BrokerConfig struct {
 	// can be included, per list, in one request. If 0, the value
 	// MaxCompartmentIDs is used.
 	MaxCompartmentIDs int
+
+	// Session cache limits; see ResponderSessions. Sessions with clients
+	// and sessions with proxies and servers are cached separately, as are
+	// sessions that are not yet established. When 0, defaults are used.
+	// These values are applied only when the broker is created.
+	PendingSessionsMaxSize     int
+	ClientSessionsMaxSize      int
+	ClientSessionsTTL          time.Duration
+	ProxyServerSessionsMaxSize int
+	ProxyServerSessionsTTL     time.Duration
 }
 
 // BrokerLoggedEvent is an error type which indicates that the broker has
@@ -295,17 +304,6 @@ func NewBroker(config *BrokerConfig) (*Broker, error) {
 
 	initiatorSessions := NewInitiatorSessions(config.PrivateKey)
 
-	// responderSessions are secure sessions initiated by clients and proxies
-	// and used to send requests to the broker. Clients and proxies are
-	// configured to establish sessions only with specified broker public keys.
-
-	responderSessions, err := NewResponderSessions(
-		config.PrivateKey, config.ObfuscationRootSecret,
-		config.ObfuscationAntiReplayHistorySize)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-
 	// The broker ID is the broker's session public key in Curve25519 form.
 	publicKey, err := config.PrivateKey.GetPublicKey()
 	if err != nil {
@@ -322,7 +320,6 @@ func NewBroker(config *BrokerConfig) (*Broker, error) {
 		config:            config,
 		brokerID:          ID(brokerID),
 		initiatorSessions: initiatorSessions,
-		responderSessions: responderSessions,
 		matcher: NewMatcher(&MatcherConfig{
 			Logger: config.Logger,
 
@@ -345,16 +342,37 @@ func NewBroker(config *BrokerConfig) (*Broker, error) {
 
 		proxyQualityState: proxyQuality,
 
-		dslRequestRateLimiters: lrucache.NewWithLRU(
-			0,
-			time.Duration(brokerRateLimiterReapHistoryFrequencySeconds)*time.Second,
-			brokerRateLimiterMaxCacheEntries),
+		dslRequestRateLimiters: lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, *rate.Limiter]{
+			DefaultTTL: 0,
+			MaxEntries: brokerRateLimiterMaxCacheEntries,
+		}),
 	}
 
-	b.pendingServerReports = lrucache.NewWithLRU(
-		common.ValueOrDefault(config.PendingServerReportsTTL, brokerPendingServerReportsTTL),
-		1*time.Minute,
-		brokerPendingServerReportsMaxSize)
+	// responderSessions are secure sessions initiated by clients, proxies
+	// and servers, and used to send requests to the broker. Clients and
+	// proxies are configured to establish sessions only with specified
+	// broker public keys.
+
+	b.responderSessions, err = NewPrioritizedResponderSessions(
+		config.PrivateKey,
+		config.ObfuscationRootSecret,
+		config.ObfuscationAntiReplayHistorySize,
+		b.classifySession,
+		&ResponderSessionsLimits{
+			PendingMaxSize:  config.PendingSessionsMaxSize,
+			MaxSize:         config.ClientSessionsMaxSize,
+			TTL:             config.ClientSessionsTTL,
+			PriorityMaxSize: config.ProxyServerSessionsMaxSize,
+			PriorityTTL:     config.ProxyServerSessionsTTL,
+		})
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+
+	b.pendingServerReports = lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, *pendingServerReport]{
+		DefaultTTL: common.ValueOrDefault(config.PendingServerReportsTTL, brokerPendingServerReportsTTL),
+		MaxEntries: brokerPendingServerReportsMaxSize,
+	})
 
 	b.proxyAnnounceTimeout.Store(int64(config.ProxyAnnounceTimeout))
 	b.clientOfferTimeout.Store(int64(config.ClientOfferTimeout))
@@ -640,6 +658,42 @@ func (b *Broker) HandleSessionPacket(
 			"HandlePacket returned packet and error")
 	}
 	return outPacket, nil
+}
+
+// classifySession gives high priority to sessions with proxies and with
+// known servers, so that these sessions, which are fewer and longer lived,
+// are not evicted to make room for sessions with clients. Clients include
+// in-proxy clients and DSL clients.
+//
+// Limitations:
+//   - A session is classified by its first request, which any initiator can
+//     send.
+//   - A server is known only after the broker has received a client offer for
+//     that server; see knownServerInitiatorIDs. A session established by a
+//     server before then, such as after a broker restart, has default
+//     priority until the server establishes a new session.
+//
+// Implements the ClassifySession callback.
+func (b *Broker) classifySession(
+	initiatorID ID, firstRequest []byte) SessionPriority {
+
+	recordType, err := peekRecordPreambleType(firstRequest)
+	if err != nil {
+		return SessionPriorityDefault
+	}
+
+	switch recordType {
+	case recordTypeAPIProxyAnnounceRequest,
+		recordTypeAPIProxyAnswerRequest:
+		return SessionPriorityHigh
+	case recordTypeAPIServerProxyQualityRequest:
+		_, ok := b.knownServerInitiatorIDs.Load(initiatorID)
+		if ok {
+			return SessionPriorityHigh
+		}
+	}
+
+	return SessionPriorityDefault
 }
 
 // handleProxyAnnounce receives a proxy announcement, awaits a matching
@@ -1752,7 +1806,7 @@ func (b *Broker) handleClientRelayedPacket(
 		// client should also abandon the dial.
 		return nil, errors.TraceNew("no pending report")
 	}
-	pendingServerReport := entry.(*pendingServerReport)
+	pendingServerReport := entry
 
 	serverID = pendingServerReport.serverID
 
@@ -2258,7 +2312,7 @@ type brokerRateLimitParams struct {
 }
 
 func brokerRateLimit(
-	rateLimiters *lrucache.Cache,
+	rateLimiters *lrucache.LRUCache[string, *rate.Limiter],
 	limitIP string,
 	quantity int,
 	interval time.Duration) error {
@@ -2271,12 +2325,17 @@ func brokerRateLimit(
 
 	entry, ok := rateLimiters.Get(limitIP)
 	if ok {
-		rateLimiter = entry.(*rate.Limiter)
+		rateLimiter = entry
 	} else {
+
+		// Not all callers hold a lock, so use Add, which returns the
+		// existing rate limiter when a concurrent call has added one.
+		// Otherwise, each concurrent call would get its own full burst.
 		limit := float64(quantity) / interval.Seconds()
-		rateLimiter = rate.NewLimiter(rate.Limit(limit), quantity)
-		rateLimiters.Set(
-			limitIP, rateLimiter, interval)
+		rateLimiter, _ = rateLimiters.Add(
+			limitIP,
+			rate.NewLimiter(rate.Limit(limit), quantity),
+			interval)
 	}
 
 	if !rateLimiter.Allow() {
