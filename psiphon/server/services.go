@@ -128,9 +128,11 @@ func RunServices(configJSON []byte) (retErr error) {
 			DownstreamPacketQueueSize:   config.PacketTunnelDownstreamPacketQueueSize,
 			SessionIdleExpirySeconds:    config.PacketTunnelSessionIdleExpirySeconds,
 			AllowBogons:                 config.AllowBogons,
+			ExcludedIPv4Subnets:         config.packetTunnelExcludedIPv4Subnets,
+			DisableHostSubnetDiscovery:  config.PacketTunnelDisableHostSubnetDiscovery,
 		})
 		if err != nil {
-			return errors.Trace(err)
+			return packetTunnelServerError(err)
 		}
 
 		support.PacketTunnelServer = packetTunnelServer
@@ -833,4 +835,16 @@ func (support *SupportServices) Reload() {
 			})
 		}
 	}
+}
+
+// packetTunnelServerError traces an error from tun.NewServer. When host
+// subnet discovery found a host configuration that exclusion can't work
+// around, it names the config field that turns discovery off.
+func packetTunnelServerError(err error) error {
+	if std_errors.Is(err, tun.ErrHostSubnetDiscovery) {
+		return errors.Tracef(
+			"%w; set PacketTunnelDisableHostSubnetDiscovery to start without discovery",
+			err)
+	}
+	return errors.Trace(err)
 }
