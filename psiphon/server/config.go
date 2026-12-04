@@ -45,6 +45,7 @@ import (
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/protocol"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/proxyheader"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/tactics"
+	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/tun"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/values"
 	"golang.org/x/crypto/nacl/box"
 )
@@ -264,6 +265,12 @@ type Config struct {
 	// MeekServerCertificate parameter.
 	MeekServerPrivateKey string `json:",omitempty"`
 
+	// UseECDSAWebServerCertificates specifies that generated, self-signed
+	// TLS certificates for meek, TLS-OSSH, and IETF QUIC use ECDSA P-256
+	// keys instead of RSA. gQUIC and UNFRONTED-MEEK-SESSION-TICKET-OSSH
+	// always use RSA.
+	UseECDSAWebServerCertificates bool `json:",omitempty"`
+
 	// MeekProxyForwardedForHeaders is a list of HTTP headers which
 	// may be added by downstream HTTP proxies or CDNs in front
 	// of clients. These headers supply the original client IP
@@ -431,6 +438,23 @@ type Config struct {
 	// tun.ServerConfig.SessionIdleExpirySeconds.
 	PacketTunnelSessionIdleExpirySeconds int `json:",omitempty"`
 
+	// PacketTunnelExcludedIPv4Subnets specifies
+	// tun.ServerConfig.ExcludedIPv4Subnets, in CIDR notation. LoadConfig
+	// fails if the subnets don't pass tun.ValidateExcludedIPv4Subnets.
+	// psiphond also doesn't start when the excluded subnets, configured and
+	// discovered, leave too few client addresses; see the tun package
+	// comment.
+	PacketTunnelExcludedIPv4Subnets []string `json:",omitempty"`
+
+	// PacketTunnelDisableHostSubnetDiscovery sets
+	// tun.ServerConfig.DisableHostSubnetDiscovery. When host subnet discovery
+	// fails, or finds a host configuration that exclusion can't work around,
+	// psiphond doesn't start; set this to start without discovery. Without
+	// discovery, host subnets aren't excluded; see
+	// tun.ServerConfig.DisableHostSubnetDiscovery for what that means on a
+	// host whose private network contains 10.0.0.1.
+	PacketTunnelDisableHostSubnetDiscovery bool `json:",omitempty"`
+
 	// PacketTunnelSudoNetworkConfigCommands sets
 	// tun.ServerConfig.SudoNetworkConfigCommands,
 	// packetman.Config.SudoNetworkConfigCommands, and
@@ -560,6 +584,18 @@ type Config struct {
 	// when running an in-proxy broker.
 	InproxyBrokerServerEntrySignaturePublicKey string `json:",omitempty"`
 
+	// InproxyBrokerPendingSessionsMaxSize, and the following session
+	// parameters, specify the sizes and TTLs of the broker's session
+	// caches. Sessions with in-proxy and DSL clients, and sessions with
+	// proxies and servers, are cached separately, as are sessions that are
+	// not yet established. When 0, defaults are used. These parameters are
+	// not applied upon hot reload.
+	InproxyBrokerPendingSessionsMaxSize        int `json:",omitempty"`
+	InproxyBrokerClientSessionsMaxSize         int `json:",omitempty"`
+	InproxyBrokerClientSessionsTTLSeconds      int `json:",omitempty"`
+	InproxyBrokerProxyServerSessionsMaxSize    int `json:",omitempty"`
+	InproxyBrokerProxyServerSessionsTTLSeconds int `json:",omitempty"`
+
 	// InproxyBrokerAllowCommonASNMatching overrides the default broker
 	// matching behavior which doesn't match non-personal in-proxy clients
 	// and proxies from the same ASN. This parameter is for testing only.
@@ -646,6 +682,7 @@ type Config struct {
 	providerID                                     string
 	frontingProviderID                             string
 	region                                         string
+	packetTunnelExcludedIPv4Subnets                []*net.IPNet
 	serverEntryTag                                 string
 	runningProtocols                               []string
 	runningOnlyInproxyBroker                       bool
@@ -789,6 +826,19 @@ func LoadConfig(configJSON []byte) (*Config, error) {
 
 	if config.ServerIPAddress == "" {
 		return nil, errors.TraceNew("ServerIPAddress is required")
+	}
+
+	for _, s := range config.PacketTunnelExcludedIPv4Subnets {
+		_, subnet, err := net.ParseCIDR(s)
+		if err != nil {
+			return nil, errors.Tracef("invalid PacketTunnelExcludedIPv4Subnets: %w", err)
+		}
+		config.packetTunnelExcludedIPv4Subnets = append(
+			config.packetTunnelExcludedIPv4Subnets, subnet)
+	}
+	err = tun.ValidateExcludedIPv4Subnets(config.packetTunnelExcludedIPv4Subnets)
+	if err != nil {
+		return nil, errors.Tracef("invalid PacketTunnelExcludedIPv4Subnets: %w", err)
 	}
 
 	if config.InproxyBrokerHTTP2MaxConcurrentStreams < 0 ||

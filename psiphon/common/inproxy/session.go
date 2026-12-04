@@ -32,10 +32,10 @@ import (
 	"time"
 
 	"filippo.io/edwards25519"
+	lrucache "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/cache"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/prng"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/protocol"
-	lrucache "github.com/cognusion/go-cache-lru"
 	"github.com/flynn/noise"
 	"github.com/marusama/semaphore"
 	"golang.org/x/crypto/curve25519"
@@ -51,7 +51,13 @@ const (
 	// the initial application round trip.
 	pendingSessionsTTL = time.Hour
 	sessionsTTL        = 24 * time.Hour
-	sessionsMaxSize    = 1000000
+
+	// Default cache sizes; see ResponderSessionsLimits. A pending session
+	// uses about 2.5KB and an established session about 2KB, including
+	// cache overhead.
+	pendingSessionsMaxSize  = 500000
+	sessionsMaxSize         = 1000000
+	prioritySessionsMaxSize = 500000
 
 	sessionObfuscationPaddingMinSize = 0
 	sessionObfuscationPaddingMaxSize = 256
@@ -409,9 +415,14 @@ func (s *InitiatorSessions) RoundTrip(
 // ProxyAnnounce will block any additional ProxyAnnounce requests attempting
 // to share the same InitiatorSessions. In practice, an initial
 // ProxyAnnounce/ClientOffer request is expected to block only as long as
-// there is no match, so the impact of blocking other concurrent requests is
-// limited. See comment in InitiatorRoundTrip.Next for a related future
-// enhancement.
+// there is no match. See comment in InitiatorRoundTrip.Next for a related
+// future enhancement.
+//
+// TODO: Prevent session resets from delaying ProxyAnswer requests for
+// in-flight dials behind a session-establishing ProxyAnnounce. The
+// announcement may long-poll while client offer deadlines expire.
+// Consider disabling waitToShareSession for answers or completing the
+// handshake separately from the first application request.
 //
 // NewRoundTrip does not block or perform any session operations; the
 // operations begin on the first InitiatorRoundTrip.Next call. The content of
@@ -874,6 +885,13 @@ func (r *InitiatorRoundTrip) Response() ([]byte, error) {
 // requests from only a handful of brokers, and so the TTL is not applied to
 // established sessions.
 //
+// Sessions are held in three caches, each with its own maximum size. A
+// session is in the pending cache until it is established, and is then
+// moved to the cache for its SessionPriority. Sessions in one cache are
+// never evicted to make room in another, so handshakes in progress cannot
+// evict established sessions, and default priority sessions cannot evict
+// high priority sessions.
+//
 // Multiple, concurrent sessions for a single initiator public key are
 // supported.
 type ResponderSessions struct {
@@ -885,20 +903,109 @@ type ResponderSessions struct {
 	obfuscationReplayHistory    *obfuscationReplayHistory
 	expectedInitiatorPublicKeys *sessionPublicKeyLookup
 
-	// TODO: Reduce session cache lock contention. Consider sharding the cache.
+	classifySession ClassifySession
 
-	mutex    sync.RWMutex
-	sessions *lrucache.Cache
+	// TODO: Reduce session cache lock contention. Consider further sharding
+	// the cache.
+
+	// TODO: add session cache metrics, for tuning ResponderSessionsLimits.
+	// For each cache: size, evictions by reason, and session age at
+	// eviction; and reset session tokens sent.
+
+	mutex            sync.RWMutex
+	pendingSessions  *lrucache.LRUCache[string, *session]
+	sessions         *lrucache.LRUCache[string, *session]
+	prioritySessions *lrucache.LRUCache[string, *session]
 
 	concurrentNewSessions semaphore.Semaphore
 }
 
+// SessionPriority selects the cache that holds an established session.
+type SessionPriority int
+
+const (
+	// SessionPriorityDefault is the priority of all sessions when there is
+	// no ClassifySession callback.
+	SessionPriorityDefault SessionPriority = iota
+
+	// SessionPriorityHigh sessions are cached separately, so that they are
+	// not evicted to make room for default priority sessions.
+	SessionPriorityHigh
+)
+
+// ClassifySession returns the priority for a newly established session,
+// given the authenticated initiator ID and the first request received in
+// the session. It is called once per session, and must not block.
+//
+// The priority of a session does not change. Later requests are handled
+// regardless of the priority that they would have been given as a first
+// request.
+type ClassifySession func(initiatorID ID, firstRequest []byte) SessionPriority
+
+// ResponderSessionsLimits specifies session cache sizes and TTLs. Values
+// that are not positive select the defaults. The TTLs are used only when a
+// TTL is applied to established sessions.
+type ResponderSessionsLimits struct {
+
+	// PendingMaxSize is the maximum number of sessions that are not yet
+	// established.
+	PendingMaxSize int
+
+	// MaxSize and TTL apply to established SessionPriorityDefault sessions.
+	MaxSize int
+	TTL     time.Duration
+
+	// PriorityMaxSize and PriorityTTL apply to established
+	// SessionPriorityHigh sessions.
+	PriorityMaxSize int
+	PriorityTTL     time.Duration
+}
+
 // NewResponderSessions creates a new ResponderSessions which allows any
 // initiators to establish a session. A TTL is applied to cached sessions.
+// All sessions have SessionPriorityDefault, and the default
+// ResponderSessionsLimits are used.
 func NewResponderSessions(
 	responderPrivateKey SessionPrivateKey,
 	responderRootObfuscationSecret ObfuscationSecret,
 	antiReplayHistorySize int) (*ResponderSessions, error) {
+
+	return NewPrioritizedResponderSessions(
+		responderPrivateKey,
+		responderRootObfuscationSecret,
+		antiReplayHistorySize,
+		nil,
+		nil)
+}
+
+// NewPrioritizedResponderSessions is NewResponderSessions with an optional
+// classifySession callback, which selects the priority of each session, and
+// optional limits.
+func NewPrioritizedResponderSessions(
+	responderPrivateKey SessionPrivateKey,
+	responderRootObfuscationSecret ObfuscationSecret,
+	antiReplayHistorySize int,
+	classifySession ClassifySession,
+	limits *ResponderSessionsLimits) (*ResponderSessions, error) {
+
+	if limits == nil {
+		limits = &ResponderSessionsLimits{}
+	}
+	newCache := func(
+		maxSize, defaultMaxSize int,
+		TTL, defaultTTL time.Duration) *lrucache.LRUCache[string, *session] {
+
+		if maxSize <= 0 {
+			maxSize = defaultMaxSize
+		}
+		if TTL <= 0 {
+			TTL = defaultTTL
+		}
+		return lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, *session]{
+			DefaultTTL: TTL,
+			MaxEntries: maxSize,
+		})
+	}
 
 	sendObfuscationSecret, receiveObfuscationSecret, err :=
 		deriveSessionPacketObfuscationSecrets(responderRootObfuscationSecret, true)
@@ -912,8 +1019,17 @@ func NewResponderSessions(
 		receiveObfuscationSecret: receiveObfuscationSecret,
 		applyTTL:                 true,
 		obfuscationReplayHistory: newObfuscationReplayHistory(antiReplayHistorySize),
-		sessions:                 lrucache.NewWithLRU(sessionsTTL, 1*time.Minute, sessionsMaxSize),
-		concurrentNewSessions:    semaphore.New(maxResponderConcurrentNewSessions),
+		classifySession:          classifySession,
+		pendingSessions: newCache(
+			limits.PendingMaxSize, pendingSessionsMaxSize,
+			0, pendingSessionsTTL),
+		sessions: newCache(
+			limits.MaxSize, sessionsMaxSize,
+			limits.TTL, sessionsTTL),
+		prioritySessions: newCache(
+			limits.PriorityMaxSize, prioritySessionsMaxSize,
+			limits.PriorityTTL, sessionsTTL),
+		concurrentNewSessions: semaphore.New(maxResponderConcurrentNewSessions),
 	}, nil
 }
 
@@ -976,16 +1092,16 @@ func (s *ResponderSessions) SetKnownInitiatorPublicKeys(
 	// Limitations:
 	// - Doesn't interrupt a concurrent request in progress which has already
 	//   called getSession
-	// - lrucache doesn't have iterator; Items creates a full copy of the
-	//   cache state
 
-	for sessionIDStr, entry := range s.sessions.Items() {
+	for _, cache := range s.caches() {
+		for sessionIDStr, entry := range cache.All() {
 
-		// Each session.hasUnexpectedInitiatorPublicKey indirectly references
-		// s.expectedInitiatorPublicKeys, which was updated above with the
-		// new set of valid public keys.
-		if entry.Object.(*session).hasUnexpectedInitiatorPublicKey() {
-			s.sessions.Delete(sessionIDStr)
+			// Each session.hasUnexpectedInitiatorPublicKey indirectly
+			// references s.expectedInitiatorPublicKeys, which was updated
+			// above with the new set of valid public keys.
+			if entry.hasUnexpectedInitiatorPublicKey() {
+				cache.Delete(sessionIDStr)
+			}
 		}
 	}
 
@@ -1016,14 +1132,16 @@ func (s *ResponderSessions) GetEstablishedKnownInitiatorIDs() map[ID]struct{} {
 		return initiatorIDs
 	}
 
-	for _, entry := range s.sessions.Items() {
-		session := entry.Object.(*session)
-		initiatorID, err := session.getPeerID()
-		if err != nil {
-			// When getPeerID fails, the session is not yet established.
-			continue
+	for _, cache := range s.caches() {
+		for _, session := range cache.All() {
+			initiatorID, err := session.getPeerID()
+			if err != nil {
+				// When getPeerID fails, the session is not yet
+				// established.
+				continue
+			}
+			initiatorIDs[initiatorID] = struct{}{}
 		}
-		initiatorIDs[initiatorID] = struct{}{}
 	}
 
 	return initiatorIDs
@@ -1193,9 +1311,6 @@ func (s *ResponderSessions) HandlePacket(
 		requestPayload = payload
 	}
 
-	// Extend the session TTL.
-	s.touchSession(sessionID, session)
-
 	initiatorID, err := session.getPeerID()
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -1208,6 +1323,12 @@ func (s *ResponderSessions) HandlePacket(
 	}
 
 	request := sessionRoundTrip.Payload
+
+	// Extend the session TTL. A newly established session is also moved
+	// from the pending cache to the cache for its priority. This is done
+	// before the request handler is called, since the handler may block for
+	// a long time.
+	s.touchSession(sessionID, session, initiatorID, request)
 
 	response, err := requestHandler(initiatorID, request)
 	if err != nil {
@@ -1247,9 +1368,14 @@ func (s *ResponderSessions) HandlePacket(
 }
 
 // touchSession sets a cached session for the specified session ID; if the
-// session is already in the cache, its TTL is extended. The LRU session
-// cache entry may be discarded once the cache is full.
-func (s *ResponderSessions) touchSession(sessionID ID, session *session) {
+// session is already in the cache, its TTL is extended. The session cache
+// entry may be evicted once the cache is full.
+//
+// touchSession is called only for established sessions. A session that is
+// still assigned to the pending cache is assigned its priority, using
+// initiatorID and request, and is moved to the cache for that priority.
+func (s *ResponderSessions) touchSession(
+	sessionID ID, session *session, initiatorID ID, request []byte) {
 
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
@@ -1274,7 +1400,49 @@ func (s *ResponderSessions) touchSession(sessionID ID, session *session) {
 		// requests to complete. These sessions have no TTL.
 		TTL = lrucache.NoExpiration
 	}
-	s.sessions.Set(string(sessionID[:]), session, TTL)
+
+	strSessionID := string(sessionID[:])
+
+	if session.cache == s.pendingSessions {
+
+		cache := s.sessions
+		if s.classifySession != nil &&
+			s.classifySession(initiatorID, request) == SessionPriorityHigh {
+			cache = s.prioritySessions
+		}
+
+		// The session is added to its new cache before it is removed from
+		// the pending cache. See ResponderSessions.mutex.
+		session.cache = cache
+		cache.Set(strSessionID, session, TTL)
+		s.pendingSessions.Delete(strSessionID)
+		return
+	}
+
+	session.cache.Set(strSessionID, session, TTL)
+}
+
+// caches returns all the session caches.
+func (s *ResponderSessions) caches() []*lrucache.LRUCache[string, *session] {
+	return []*lrucache.LRUCache[string, *session]{
+		s.prioritySessions, s.sessions, s.pendingSessions}
+}
+
+// lookupSession returns the cached session for the specified session ID.
+// Assumes s.mutex is locked, for reading or writing.
+func (s *ResponderSessions) lookupSession(strSessionID string) (*session, bool) {
+
+	// Check the established caches first: most packets are for established
+	// sessions.
+	session, ok := s.prioritySessions.Get(strSessionID)
+	if ok {
+		return session, true
+	}
+	session, ok = s.sessions.Get(strSessionID)
+	if ok {
+		return session, true
+	}
+	return s.pendingSessions.Get(strSessionID)
 }
 
 // getSession returns an existing session for the specified session ID, or
@@ -1284,12 +1452,11 @@ func (s *ResponderSessions) getSession(sessionID ID) (*session, error) {
 	// Concurrency: profiling indicates that holding the mutex lock here when
 	// calling newSession leads to high contention and blocking. Instead,
 	// release the lock after checking for an existing session, and then
-	// recheck -- using lrucache.Add, which fails if an entry exists -- when
+	// recheck -- using Add, which retains an existing entry -- when
 	// inserting.
 	//
 	// A read-only lock is obtained on the initial check, allowing for
-	// concurrent checks; however, note that lrucache has its own RWMutex and
-	// obtains a write lock in Get when LRU ejection may need to be performed.
+	// concurrent checks. The cache's Get does not take a lock.
 	//
 	// A semaphore is used to enforce a sanity check maximum number of
 	// concurrent newSession calls.
@@ -1299,11 +1466,11 @@ func (s *ResponderSessions) getSession(sessionID ID) (*session, error) {
 	strSessionID := string(sessionID[:])
 
 	s.mutex.RLock()
-	entry, ok := s.sessions.Get(strSessionID)
+	entry, ok := s.lookupSession(strSessionID)
 	s.mutex.RUnlock()
 
 	if ok {
-		return entry.(*session), nil
+		return entry, nil
 	}
 
 	err := s.concurrentNewSessions.Acquire(context.Background(), 1)
@@ -1326,15 +1493,23 @@ func (s *ResponderSessions) getSession(sessionID ID) (*session, error) {
 		return nil, errors.Trace(err)
 	}
 
-	// When !s.applyTTL, touchSession removes the TTL only after the session
-	// is established.
+	// The new session is added to the pending cache. touchSession moves it
+	// to an established cache, and, when !s.applyTTL, removes the TTL, only
+	// after the session is established.
+	//
+	// Check all the caches again, since Add checks only the pending cache.
 	s.mutex.Lock()
-	err = s.sessions.Add(
-		strSessionID, session, pendingSessionsTTL)
+	_, exists := s.lookupSession(strSessionID)
+	added := false
+	if !exists {
+		session.cache = s.pendingSessions
+		_, added = s.pendingSessions.Add(
+			strSessionID, session, pendingSessionsTTL)
+	}
 	s.mutex.Unlock()
 
-	if err != nil {
-		return nil, errors.Trace(err)
+	if !added {
+		return nil, errors.TraceNew("session already exists")
 	}
 
 	return session, nil
@@ -1355,10 +1530,13 @@ func (s *ResponderSessions) removeFailedSession(sessionID ID, session *session) 
 		}
 	}
 
+	if session.cache == nil {
+		return
+	}
 	strSessionID := string(sessionID[:])
-	entry, ok := s.sessions.Get(strSessionID)
+	entry, ok := session.cache.Get(strSessionID)
 	if ok && entry == session {
-		s.sessions.Delete(strSessionID)
+		session.cache.Delete(strSessionID)
 	}
 }
 
@@ -1568,6 +1746,11 @@ type session struct {
 	receiveObfuscationSecret    ObfuscationSecret
 	replayHistory               *obfuscationReplayHistory
 	expectedInitiatorPublicKeys *sessionPublicKeyLookup
+
+	// cache is the ResponderSessions cache that the session is assigned
+	// to, or nil for initiator sessions. It is guarded by
+	// ResponderSessions.mutex.
+	cache *lrucache.LRUCache[string, *session]
 
 	mutex               sync.Mutex
 	state               sessionState
