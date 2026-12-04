@@ -21,7 +21,6 @@ package tun
 
 import (
 	"bytes"
-	std_errors "errors"
 	"fmt"
 	"net"
 	"slices"
@@ -348,18 +347,12 @@ func makeExcludedIndexes(
 	return excluded, nil
 }
 
-// ErrHostSubnetDiscovery is wrapped by the NewServer errors for host
-// configurations, found by host subnet discovery, that exclusion can't
-// work around. With ServerConfig.DisableHostSubnetDiscovery set, NewServer
-// doesn't return them.
-var ErrHostSubnetDiscovery = std_errors.New("found by host subnet discovery")
-
 // newServerExcludedIndexes returns the excluded indexes for the configured
 // and discovered host subnets, and logs them. It returns an error for host
 // configurations that exclusion can't work around; see the package
-// comment. Each error wraps ErrHostSubnetDiscovery, since discovered
-// subnets cause it. hostSubnetDiscovery is logged, and is whether
-// discovery ran.
+// comment. The caller sets hostSubnetDiscovery when discovery ran and
+// hostSubnets holds the subnets it found. hostSubnetDiscovery is
+// only logged.
 func newServerExcludedIndexes(
 	logger common.Logger,
 	configuredSubnets []*net.IPNet,
@@ -380,8 +373,8 @@ func newServerExcludedIndexes(
 	// privateSubnetIPv4; see ValidateExcludedIPv4Subnet.
 	if containsPrivateSubnetIPv4(hostSubnets) {
 		return nil, errors.Tracef(
-			"%s is also routed through another interface: %w",
-			privateSubnetIPv4, ErrHostSubnetDiscovery)
+			"%s is also routed through another interface",
+			privateSubnetIPv4)
 	}
 
 	// A host subnet that contains the server tun device address, 10.0.0.1,
@@ -399,8 +392,8 @@ func newServerExcludedIndexes(
 	serverIndex := int32(serverIPv4[1])<<16 | int32(serverIPv4[2])<<8 | int32(serverIPv4[3])
 	if excluded.contains(serverIndex) {
 		return nil, errors.Tracef(
-			"server tun device address %s is in a host subnet: %s: %w",
-			serverIP, excluded, ErrHostSubnetDiscovery)
+			"server tun device address %s is in a host subnet: %s",
+			serverIP, excluded)
 	}
 
 	// See minAvailableAddresses. NewServer has already checked that the
@@ -409,9 +402,8 @@ func newServerExcludedIndexes(
 	availableAddresses := excluded.available()
 	if availableAddresses < minAvailableAddresses {
 		return nil, errors.Tracef(
-			"excluded subnets leave %d client addresses, fewer than %d: %s: %w",
-			availableAddresses, minAvailableAddresses, excluded,
-			ErrHostSubnetDiscovery)
+			"excluded subnets leave %d client addresses, fewer than %d: %s",
+			availableAddresses, minAvailableAddresses, excluded)
 	}
 
 	logger.WithTraceFields(
