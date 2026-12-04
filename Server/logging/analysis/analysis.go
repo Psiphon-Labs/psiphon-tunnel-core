@@ -611,7 +611,7 @@ func parseInterface(i interface{}) interface{} {
 	}
 }
 
-// sortLogModelsDescending merges all log models of different types and then
+// SortLogModels merges all log models of different types and then
 // sorts them in ascending order by the number times each occurs. Returns the
 // sorted list and the total number of logs represented by each log model in
 // the list.

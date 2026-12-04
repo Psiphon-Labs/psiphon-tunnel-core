@@ -102,7 +102,7 @@ func NewProxyQuality() *ProxyQualityState {
 	return q
 }
 
-// SetProxyQualityRequestParameters overrides default values for proxy quality
+// SetParameters overrides default values for proxy quality
 // state management parameters.
 //
 // qualityTTL is the TTL for a proxy's quality entry. Each AddQuality call

@@ -254,9 +254,9 @@ func PsiphonTunnelStart(cConfigJSON, cEmbeddedServerEntryList *C.char, cParams *
 	return managedStartResult
 }
 
-// Stop stops the controller if it is running and waits for it to clean up and exit.
+// PsiphonTunnelStop stops the controller if it is running and waits for it to clean up and exit.
 //
-// Stop should always be called after a successful call to Start to ensure the
+// PsiphonTunnelStop should always be called after a successful call to PsiphonTunnelStart to ensure the
 // controller is not left running and memory is released.
 // It is safe to call this function when the tunnel is not running.
 //
