@@ -162,16 +162,17 @@ func (b *datastoreBucket) get(key []byte) []byte {
 	if err != nil {
 		if err != badger.ErrKeyNotFound {
 			// The original datastore interface does not return an error from
-			// Get, so emit notice.
+			// Get, so emit notice. The key is not logged, as keys may
+			// contain sensitive values, such as network IDs.
 			NoticeWarning("get failed: %s: %s",
-				string(keyWithPrefix), errors.Trace(err))
+				string(b.name), errors.Trace(err))
 		}
 		return nil
 	}
 	value, err := item.Value()
 	if err != nil {
 		NoticeWarning("get failed: %s: %s",
-			string(keyWithPrefix), errors.Trace(err))
+			string(b.name), errors.Trace(err))
 		return nil
 	}
 	return value

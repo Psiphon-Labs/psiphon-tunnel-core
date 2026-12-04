@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
+	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/tactics"
 	utls "github.com/Psiphon-Labs/utls"
 )
 
@@ -137,5 +138,110 @@ func TestStandAloneGetTactics(t *testing.T) {
 
 	if atomic.LoadInt32(&gotTactics) != 1 {
 		t.Fatalf("failed to get tactics")
+	}
+}
+
+// testChangingNetworkState reports no network connectivity and the network
+// ID "UNKNOWN" until HasNetworkConnectivity has been called once, and then
+// network connectivity and networkID. The first HasNetworkConnectivity call
+// is made when GetTactics, after its initial stored tactics check, waits for
+// network connectivity.
+type testChangingNetworkState struct {
+	networkID    string
+	networkUp    atomic.Bool
+	unknownCount atomic.Int32
+}
+
+func (s *testChangingNetworkState) GetNetworkID() string {
+	if !s.networkUp.Load() {
+		s.unknownCount.Add(1)
+		return "UNKNOWN"
+	}
+	return s.networkID
+}
+
+func (s *testChangingNetworkState) HasNetworkConnectivity() int {
+	if !s.networkUp.Swap(true) {
+		return 0
+	}
+	return 1
+}
+
+// TestGetTacticsNetworkIDChange checks that GetTactics uses stored tactics
+// for the current network ID when the network ID changes after the initial
+// stored tactics check.
+func TestGetTacticsNetworkIDChange(t *testing.T) {
+
+	testDataDirName, err := ioutil.TempDir("", "psiphon-tactics-test")
+	if err != nil {
+		t.Fatalf("TempDir failed: %s\n", err)
+	}
+	defer os.RemoveAll(testDataDirName)
+
+	networkState := &testChangingNetworkState{networkID: "WIFI-test"}
+
+	// The network ID cache is left enabled, with a TTL longer than the test
+	// run, so that a cached "UNKNOWN" network ID would still be returned
+	// after the network ID changes.
+	networkIDCacheTTLMilliseconds := 60000
+
+	config := &Config{
+		PropagationChannelId:          "0",
+		SponsorId:                     "0",
+		DataRootDirectory:             testDataDirName,
+		NetworkIDGetter:               networkState,
+		NetworkConnectivityChecker:    networkState,
+		NetworkIDCacheTTLMilliseconds: &networkIDCacheTTLMilliseconds,
+	}
+
+	err = config.Commit(false)
+	if err != nil {
+		t.Fatalf("error committing configuration file: %s", err)
+	}
+
+	// Store unexpired tactics for the network ID that is reported after the
+	// network ID change. There are no stored tactics for "UNKNOWN" and no
+	// server entries, so no tactics request can succeed.
+
+	storedTag := "stored-tactics-tag"
+
+	record, err := json.Marshal(&tactics.Record{
+		Tag:    storedTag,
+		Expiry: time.Now().UTC().Add(1 * time.Hour),
+		Tactics: tactics.Tactics{
+			TTL:         "1h",
+			Probability: 1.0,
+			Parameters: map[string]interface{}{
+				"NetworkLatencyMultiplier": 2.0,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %s", err)
+	}
+
+	err = GetTacticsStorer(config).SetTacticsRecord(networkState.networkID, record)
+	if err != nil {
+		t.Fatalf("SetTacticsRecord failed: %s", err)
+	}
+
+	networkState.unknownCount.Store(0)
+
+	tacticsCtx, cancelFunc := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelFunc()
+
+	fetched := GetTactics(tacticsCtx, config, true)
+
+	if fetched {
+		t.Fatalf("unexpected tactics fetch")
+	}
+
+	if networkState.unknownCount.Load() == 0 {
+		t.Fatalf("initial stored tactics check did not use the unknown network ID")
+	}
+
+	tag := config.GetParameters().Get().Tag()
+	if tag != storedTag {
+		t.Fatalf("unexpected tactics tag: %q", tag)
 	}
 }

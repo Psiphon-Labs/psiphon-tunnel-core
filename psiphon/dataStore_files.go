@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
 )
 
@@ -216,8 +217,11 @@ func (b *datastoreBucket) get(key []byte) []byte {
 	valueBuffer, err := b.tx.db.readBuffer(filename)
 	if err != nil {
 		// The original datastore interface does not return an error from Get,
-		// so emit notice.
-		NoticeWarning("get failed: %s", errors.Trace(err))
+		// so emit notice. The file path is redacted, as the file name is
+		// derived from the key and keys may contain sensitive values, such
+		// as network IDs.
+		NoticeWarning("get failed: %s",
+			errors.Trace(common.RedactFilePathsError(err, filename)))
 		return nil
 	}
 	if valueBuffer == nil {

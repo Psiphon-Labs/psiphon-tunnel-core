@@ -36,7 +36,9 @@ import (
 // GetTactics attempts to apply tactics, for the current network, to the given
 // config. GetTactics first checks for unexpired stored tactics, which it will
 // immediately return. If no unexpired stored tactics are found, tactics
-// requests are attempted until the input context is cancelled.
+// requests are attempted until the input context is cancelled. Before each
+// request, when the network ID has changed since the last stored tactics
+// check, stored tactics are checked again for the current network ID.
 //
 // Callers may pass in a context that is already done. In this case, stored
 // tactics, when available, are applied but no request will be attempted.
@@ -72,12 +74,14 @@ func GetTactics(ctx context.Context, config *Config, useStoredTactics bool) (fet
 	//    remote egress region/ISP, not the local region/ISP.
 
 	var tacticsRecord *tactics.Record
+	var storedTacticsNetworkID string
 
 	if useStoredTactics {
+		storedTacticsNetworkID = config.GetNetworkID()
 		var err error
 		tacticsRecord, err = tactics.UseStoredTactics(
 			GetTacticsStorer(config),
-			config.GetNetworkID())
+			storedTacticsNetworkID)
 		if err != nil {
 			NoticeWarning("get stored tactics failed: %s", errors.Trace(err))
 
@@ -109,6 +113,31 @@ func GetTactics(ctx context.Context, config *Config, useStoredTactics bool) (fet
 			if !WaitForNetworkConnectivity(
 				ctx, config.NetworkConnectivityChecker, nil) {
 				return
+			}
+
+			// The network ID may have changed while waiting for network
+			// connectivity, or since the last iteration. Check for stored
+			// tactics for the current network ID before making a request.
+
+			if useStoredTactics {
+				networkID := config.GetNetworkID()
+				if networkID != storedTacticsNetworkID {
+					storedTacticsNetworkID = networkID
+					tacticsRecord, err = tactics.UseStoredTactics(
+						GetTacticsStorer(config), networkID)
+					if err != nil {
+						// As with the initial stored tactics check, abort
+						// on a local datastore error. FetchTactics reads
+						// the same record and would also fail, after
+						// dialing.
+						NoticeWarning(
+							"get stored tactics failed: %s", errors.Trace(err))
+						return
+					}
+					if tacticsRecord != nil {
+						break
+					}
+				}
 			}
 
 			serverEntry, _, err := iterator.Next(ctx)
