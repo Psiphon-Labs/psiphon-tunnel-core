@@ -65,6 +65,7 @@ func Listen(
 	_ *obfuscator.SeedHistory,
 	_ *tls.Certificate,
 	_ bool,
+	_ bool,
 	_ bool) (net.Listener, error) {
 
 	return nil, errors.TraceNew("operation is not enabled")

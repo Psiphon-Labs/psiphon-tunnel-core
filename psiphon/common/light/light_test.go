@@ -673,6 +673,7 @@ func runTestLightProxyTunnel() error {
 			nil,
 			&tunnelCert,
 			false,
+			false,
 			false)
 		if err != nil {
 			return errors.Trace(err)

@@ -5430,6 +5430,9 @@ func (n *loggingNetworkIDGetter) GetNetworkID() string {
 // and other operations that start with fetching the current network ID, the
 // return values are cached for a short time. On platforms that invoke
 // NetworkChanged, the cache is flushed immediately upon a network change.
+//
+// The unknown network ID is not cached when there is a
+// NetworkConnectivityChecker; see GetNetworkID.
 type cachingNetworkIDGetter struct {
 	config *Config
 	n      NetworkIDGetter
@@ -5457,6 +5460,34 @@ func (n *cachingNetworkIDGetter) GetNetworkID() string {
 	}
 
 	networkID := n.n.GetNetworkID()
+
+	// Don't cache the unknown network ID on hosts that report when there is
+	// no network. On these hosts, the network ID changes from unknown when
+	// network connectivity is restored, and the host may not call
+	// NetworkChanged, which flushes the cache.
+	//
+	// NetworkConnectivityChecker is checked only to identify these hosts. It
+	// is not called, as HasNetworkConnectivity may also notify the host app
+	// that tunnel-core is waiting for network connectivity.
+	//
+	// Limitations:
+	//
+	// - Any other cached network ID may still be returned, until the cache
+	//   expires, after the network changes without a NetworkChanged call.
+	//   This is not expected in practice, as hosts that report network
+	//   changes call NetworkChanged and the cache TTL is short.
+	//
+	// - Hosts with a NetworkConnectivityChecker that always report the
+	//   unknown network ID do not benefit from the cache.
+	//
+	// TODO: hosts that always report the unknown network ID now call the
+	// host for every GetNetworkID. Should the unknown network ID be cached
+	// for these hosts, and the cache flushed when network connectivity is
+	// restored?
+	if networkID == unknownNetworkID &&
+		n.config.NetworkConnectivityChecker != nil {
+		return networkID
+	}
 
 	p := n.config.GetParameters().Get()
 	ttl := p.Duration(parameters.NetworkIDCacheTTL)

@@ -37,6 +37,7 @@ import (
 
 	tls "github.com/Psiphon-Labs/psiphon-tls"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
+	lrucache "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/cache"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/inproxy"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/obfuscator"
@@ -46,7 +47,6 @@ import (
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/quic"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/tlsdialer"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/tun"
-	lrucache "github.com/cognusion/go-cache-lru"
 	"golang.org/x/time/rate"
 )
 
@@ -54,24 +54,22 @@ const (
 	LIGHT_PROTOCOL_TLS  = "TLS"
 	LIGHT_PROTOCOL_QUIC = "QUIC"
 
-	obfuscationKeySize              = 32
-	defaultPreHeaderDeadlineMin     = 30 * time.Second
-	defaultPreHeaderDeadlineMax     = 120 * time.Second
-	preHeaderDeadlineStep           = 10 * time.Second
-	defaultInactivityTimeout        = 5 * time.Minute // Matches server.SSH_CONNECTION_READ_DEADLINE, the longer, post API handshake server inactivity timeout.
-	defaultUpstreamDialTimeout      = 5 * time.Second
-	defaultRelayBufferSize          = 16384
-	rateLimiterReapHistoryFrequency = 300 * time.Second
-	rateLimiterMaxCacheEntries      = 1000000
-	defaultPerIPRateLimitQuantity   = 100000
-	defaultPerIPRateLimitInterval   = 1 * time.Minute
-	defaultPerIPMaxConcurrent       = 50000
-	defaultMaxConcurrent            = 1000000
-	defaultDialFallbackDelay        = 300 * time.Millisecond
-	proxyActivityUpdatePeriod       = 1 * time.Second
-	defaultDNSResolverCacheMaxSize  = 256
-	defaultDNSResolverCacheTTL      = 10 * time.Second
-	dnsResolverCacheReapFrequency   = 1 * time.Minute
+	obfuscationKeySize             = 32
+	defaultPreHeaderDeadlineMin    = 30 * time.Second
+	defaultPreHeaderDeadlineMax    = 120 * time.Second
+	preHeaderDeadlineStep          = 10 * time.Second
+	defaultInactivityTimeout       = 5 * time.Minute // Matches server.SSH_CONNECTION_READ_DEADLINE, the longer, post API handshake server inactivity timeout.
+	defaultUpstreamDialTimeout     = 5 * time.Second
+	defaultRelayBufferSize         = 16384
+	rateLimiterMaxCacheEntries     = 1000000
+	defaultPerIPRateLimitQuantity  = 100000
+	defaultPerIPRateLimitInterval  = 1 * time.Minute
+	defaultPerIPMaxConcurrent      = 50000
+	defaultMaxConcurrent           = 1000000
+	defaultDialFallbackDelay       = 300 * time.Millisecond
+	proxyActivityUpdatePeriod      = 1 * time.Second
+	defaultDNSResolverCacheMaxSize = 256
+	defaultDNSResolverCacheTTL     = 10 * time.Second
 
 	defaultTunnelUpstreamDialTimeout = 10 * time.Second
 )
@@ -477,11 +475,11 @@ type Proxy struct {
 
 	limitsMutex                sync.Mutex
 	perIPConcurrentConnections map[string]int
-	rateLimiters               *lrucache.Cache
+	rateLimiters               *lrucache.LRUCache[string, *rate.Limiter]
 	proxyLimits                *common.ProxyLimits
 
 	dnsResolver *net.Resolver
-	dnsCache    *lrucache.Cache
+	dnsCache    *lrucache.LRUCache[string, netTCPAddrs]
 
 	connectionNumber atomic.Int64
 	paused           atomic.Bool
@@ -802,7 +800,7 @@ func NewProxy(
 	// resolver while will consume an OS thread.
 
 	var dnsResolver *net.Resolver
-	var dnsCache *lrucache.Cache
+	var dnsCache *lrucache.LRUCache[string, netTCPAddrs]
 	if dialer != nil {
 		dnsResolver = &net.Resolver{
 			PreferGo: true,
@@ -819,10 +817,10 @@ func NewProxy(
 		dialer.Resolver = dnsResolver
 
 		if dnsResolverCacheMaxSize > 0 && dnsResolverCacheTTL > 0 {
-			dnsCache = lrucache.NewWithLRU(
-				dnsResolverCacheTTL,
-				dnsResolverCacheReapFrequency,
-				dnsResolverCacheMaxSize)
+			dnsCache = lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, netTCPAddrs]{
+				DefaultTTL: dnsResolverCacheTTL,
+				MaxEntries: dnsResolverCacheMaxSize,
+			})
 		}
 	}
 
@@ -897,10 +895,10 @@ func NewProxy(
 		personalCompartmentID: personalCompartmentID,
 
 		perIPConcurrentConnections: make(map[string]int),
-		rateLimiters: lrucache.NewWithLRU(
-			0,
-			rateLimiterReapHistoryFrequency,
-			rateLimiterMaxCacheEntries),
+		rateLimiters: lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, *rate.Limiter]{
+			DefaultTTL: 0,
+			MaxEntries: rateLimiterMaxCacheEntries,
+		}),
 		personalRegionActivity: make(map[string]*regionActivity),
 		commonRegionActivity:   make(map[string]*regionActivity),
 	}
@@ -1168,6 +1166,7 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 					proxy.config.ObfuscationKey,
 					proxy.obfuscatorSeedHistory,
 					&proxy.tlsConfig.Certificates[0],
+					false,
 					false,
 					false)
 			}
@@ -2402,7 +2401,7 @@ func (proxy *Proxy) applyRateLimit(limitIP string) error {
 
 	entry, ok := proxy.rateLimiters.Get(limitIP)
 	if ok {
-		rateLimiter = entry.(*rate.Limiter)
+		rateLimiter = entry
 	} else {
 		limit := float64(proxy.rateLimitQuantity) / proxy.rateLimitInterval.Seconds()
 		rateLimiter = rate.NewLimiter(rate.Limit(limit), proxy.rateLimitQuantity)
@@ -2506,7 +2505,7 @@ func (proxy *Proxy) resolve(
 
 		cachedAddrs, ok := proxy.dnsCache.Get(destinationAddress)
 		if ok {
-			addrs = cachedAddrs.(netTCPAddrs)
+			addrs = cachedAddrs
 			cached = true
 		}
 	}

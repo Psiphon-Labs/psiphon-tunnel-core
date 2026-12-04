@@ -404,7 +404,7 @@ func runTestControllerLightFallbackProxy(
 
 func startLightTestWebServer(ctx context.Context) (string, func(), error) {
 
-	certificate, privateKey, _, err := common.GenerateWebServerCertificate("localhost")
+	certificate, privateKey, _, err := common.GenerateWebServerCertificate("localhost", false)
 	if err != nil {
 		return "", nil, errors.Trace(err)
 	}
@@ -1103,7 +1103,7 @@ func runTestLightProxyTLSDialer() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 
 	certificate, privateKey, verifyPin, err :=
-		common.GenerateWebServerCertificate("localhost")
+		common.GenerateWebServerCertificate("localhost", false)
 	if err != nil {
 		cancel()
 		return errors.Trace(err)
@@ -2311,7 +2311,7 @@ func newRunningLightProxyTestConfig(t *testing.T) *Config {
 	t.Helper()
 
 	certificate, privateKey, _, err :=
-		common.GenerateWebServerCertificate("localhost")
+		common.GenerateWebServerCertificate("localhost", false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -142,6 +142,9 @@ type Listener struct {
 // When clientRandomHistory is nil, the Listener creates its own. Listeners
 // that share an obfuscationKey should share a clientRandomHistory, so that
 // a client random accepted by one is not accepted again by another.
+//
+// When tlsCertificate is nil, the Listener generates its own, and
+// useECDSACertificate selects its key type.
 func Listen(
 	logger common.Logger,
 	irregularTunnelLogger func(string, error, common.LogFields),
@@ -153,21 +156,27 @@ func Listen(
 	clientRandomHistory *obfuscator.SeedHistory,
 	tlsCertificate *tls.Certificate,
 	enableGQUIC bool,
-	enable0RTT bool) (net.Listener, error) {
+	enable0RTT bool,
+	useECDSACertificate bool) (net.Listener, error) {
 
-	if tlsCertificate == nil {
-		certificate, privateKey, _, err :=
-			common.GenerateWebServerCertificate(values.GetHostName())
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-
-		generatedCertificate, err := tls.X509KeyPair(
-			[]byte(certificate), []byte(privateKey))
+	var gQUICCertificate tls.Certificate
+	if tlsCertificate != nil {
+		gQUICCertificate = *tlsCertificate
+	} else {
+		generatedCertificate, err := generateCertificate(useECDSACertificate)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
 		tlsCertificate = &generatedCertificate
+
+		// gQUIC always uses an RSA certificate.
+		gQUICCertificate = generatedCertificate
+		if enableGQUIC && useECDSACertificate {
+			gQUICCertificate, err = generateCertificate(false)
+			if err != nil {
+				return nil, errors.Trace(err)
+			}
+		}
 	}
 
 	if packetConn == nil {
@@ -330,6 +339,7 @@ func Listen(
 			additionalMaxPacketSizeAdjustment,
 			verifyClientHelloRandom,
 			*tlsCertificate,
+			gQUICCertificate,
 			obfuscationKey,
 			enable0RTT)
 		if err != nil {
@@ -345,6 +355,23 @@ func Listen(
 		packetConn:          obfuscatedOOBPacketConn,
 		clientRandomHistory: clientRandomHistory,
 	}, nil
+}
+
+func generateCertificate(useECDSA bool) (tls.Certificate, error) {
+
+	certificate, privateKey, _, err := common.GenerateWebServerCertificate(
+		values.GetHostName(), useECDSA)
+	if err != nil {
+		return tls.Certificate{}, errors.Trace(err)
+	}
+
+	tlsCertificate, err := tls.X509KeyPair(
+		[]byte(certificate), []byte(privateKey))
+	if err != nil {
+		return tls.Certificate{}, errors.Trace(err)
+	}
+
+	return tlsCertificate, nil
 }
 
 // Accept returns a net.Conn that wraps a single QUIC connection and stream.
@@ -1421,6 +1448,12 @@ func dialQUIC(
 
 		// Creating a session state and storing it in the TLS cache to be used
 		// for PSK (Pre-Shared Key) resumption.
+		//
+		// Limitation: when clientHelloSeed is set, the randomized ClientHello
+		// may offer TLS_AES_256_GCM_SHA384 without TLS_AES_128_GCM_SHA256.
+		// In that case, the server may select a cipher suite with a hash
+		// that doesn't match the obfuscated PSK, reject the PSK, and perform
+		// a full handshake.
 		if obfuscatedPSKKey != "" {
 			var sharedSecret [32]byte
 			key, err := hex.DecodeString(obfuscatedPSKKey)
@@ -1626,6 +1659,7 @@ func newMuxListener(
 	additionalMaxPacketSizeAdjustment int,
 	verifyClientHelloRandom func(net.Addr, []byte) bool,
 	tlsCertificate tls.Certificate,
+	gQUICCertificate tls.Certificate,
 	sharedSecret string,
 	enable0RTT bool) (*muxListener, error) {
 
@@ -1674,7 +1708,7 @@ func newMuxListener(
 
 	listener.gQUICConn = newMuxPacketConn(conn.LocalAddr(), listener)
 
-	gl, err := gQUICListen(listener.gQUICConn, tlsCertificate, serverIdleTimeout)
+	gl, err := gQUICListen(listener.gQUICConn, gQUICCertificate, serverIdleTimeout)
 	if err != nil {
 		listener.ietfQUICListener.Close()
 		return nil, errors.Trace(err)

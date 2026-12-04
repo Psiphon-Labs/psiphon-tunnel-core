@@ -56,6 +56,7 @@ import (
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/accesscontrol"
+	lrucache "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/cache"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/dsl"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/inproxy"
@@ -73,7 +74,6 @@ import (
 	pb "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/server/pb/psiphond"
 	pbr "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/server/pb/router"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/server/psinet"
-	lrucache "github.com/cognusion/go-cache-lru"
 	"github.com/miekg/dns"
 	proxyproto "github.com/pires/go-proxyproto"
 	"golang.org/x/net/nettest"
@@ -363,6 +363,7 @@ func TestTLSOSSH(t *testing.T) {
 			doTunneledNTPRequest: true,
 			doDanglingTCPConn:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -410,14 +411,16 @@ func TestFragmentedUnfrontedMeek(t *testing.T) {
 func TestUnfrontedMeekHTTPS(t *testing.T) {
 	runServer(t,
 		&runServerConfig{
-			tunnelProtocol:       "UNFRONTED-MEEK-HTTPS-OSSH",
-			tlsProfile:           protocol.TLS_PROFILE_RANDOMIZED,
-			requireAuthorization: true,
-			doTunneledWebRequest: true,
-			doTunneledNTPRequest: true,
-			doDanglingTCPConn:    true,
-			doLogHostProvider:    true,
-			doLogProtobuf:        useProtobufLogging,
+			tunnelProtocol:           "UNFRONTED-MEEK-HTTPS-OSSH",
+			tlsProfile:               protocol.TLS_PROFILE_RANDOMIZED,
+			requireAuthorization:     true,
+			doTunneledWebRequest:     true,
+			doTunneledNTPRequest:     true,
+			doDanglingTCPConn:        true,
+			doLogHostProvider:        true,
+			doLogProtobuf:            useProtobufLogging,
+			useECDSACerts:            true,
+			doNetworkOutageReconnect: true,
 		})
 }
 
@@ -447,6 +450,7 @@ func TestUnfrontedMeekHTTPSTLS13(t *testing.T) {
 			doDanglingTCPConn:    true,
 			doLogHostProvider:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -461,6 +465,23 @@ func TestUnfrontedMeekSessionTicket(t *testing.T) {
 			doDanglingTCPConn:    true,
 			doLogHostProvider:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
+		})
+}
+
+func TestUnfrontedMeekSessionTicketDemux(t *testing.T) {
+	runServer(t,
+		&runServerConfig{
+			tunnelProtocol:       "UNFRONTED-MEEK-SESSION-TICKET-OSSH",
+			passthrough:          true,
+			tlsProfile:           protocol.TLS_PROFILE_CHROME_58,
+			requireAuthorization: true,
+			doTunneledWebRequest: true,
+			doTunneledNTPRequest: true,
+			doDanglingTCPConn:    true,
+			doLogHostProvider:    true,
+			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -491,6 +512,7 @@ func TestTLSOSSHOverUnfrontedMeekHTTPSDemux(t *testing.T) {
 			doTunneledNTPRequest: true,
 			doDanglingTCPConn:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -506,6 +528,7 @@ func TestTLSOSSHOverUnfrontedMeekSessionTicketDemux(t *testing.T) {
 			doTunneledNTPRequest: true,
 			doDanglingTCPConn:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -521,6 +544,7 @@ func TestQUICOSSH(t *testing.T) {
 			doTunneledNTPRequest: true,
 			doLogHostProvider:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -537,6 +561,7 @@ func TestLimitedQUICOSSH(t *testing.T) {
 			limitQUICVersions:    true,
 			doLogHostProvider:    true,
 			doLogProtobuf:        useProtobufLogging,
+			useECDSACerts:        true,
 		})
 }
 
@@ -1051,6 +1076,8 @@ type runServerConfig struct {
 	trustedLightProxy            bool
 	useLightProxyFallback        bool
 	testDSLAccessToken           bool
+	useECDSACerts                bool
+	doNetworkOutageReconnect     bool
 
 	prependUnreachablePersonalLightProxyEntry bool
 }
@@ -1498,6 +1525,8 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 		serverConfig["EnableGQUIC"] = true
 	}
 
+	serverConfig["UseECDSAWebServerCertificates"] = runConfig.useECDSACerts
+
 	if runConfig.doLogHostProvider {
 		serverConfig["HostProvider"] = "example-host-provider"
 	}
@@ -1603,6 +1632,10 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 	resetReassembleServerLoadLogs(expectedServerLoadProtocolLogs)
 
 	serverTunnelLog := make(chan map[string]interface{}, 1)
+	reconnectedServerTunnelLog := make(chan map[string]interface{}, 1)
+	reconnectedUniqueUserLog := make(chan struct{}, 1)
+	var networkOutageStarted atomic.Bool
+	var tacticsRequestLogCount atomic.Int32
 	uniqueUserLog := make(chan map[string]interface{}, 1)
 	asnDestBytesLog := make(chan map[string]interface{}, 1)
 	reloadFilenames := []string{trafficRulesFilename, oslConfigFilename, psinetFilename}
@@ -1660,6 +1693,10 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 			default:
 			}
 		case "unique_user":
+			if networkOutageStarted.Load() {
+				sendNotificationReceived(reconnectedUniqueUserLog)
+				break
+			}
 			select {
 			case uniqueUserLog <- logFields:
 			default:
@@ -1670,9 +1707,26 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 			default:
 			}
 		case "server_tunnel":
+			if runConfig.doNetworkOutageReconnect {
+				// Deliver the log for the tunnel established after the
+				// network outage separately, so that the existing checks
+				// apply to the first tunnel.
+				isFirst, _ := logFields["is_first_tunnel_in_session"].(bool)
+				if !isFirst {
+					select {
+					case reconnectedServerTunnelLog <- logFields:
+					default:
+					}
+					break
+				}
+			}
 			select {
 			case serverTunnelLog <- logFields:
 			default:
+			}
+		case "tactics":
+			if isTacticsRequest, _ := logFields["is_tactics_request"].(bool); isTacticsRequest {
+				tacticsRequestLogCount.Add(1)
 			}
 		case "server_load":
 			select {
@@ -2231,6 +2285,28 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 
 	// Exercise the WaitForNetworkConnectivity wired-up code path.
 	clientConfig.NetworkConnectivityChecker = &networkConnectivityChecker{}
+
+	// minOutageDuration is shorter than the default TacticsWaitPeriod, so
+	// the network is restored before TacticsWaitPeriod would elapse. If the
+	// client were to make a tactics request after the network is restored,
+	// it would wait for that request before establishing a tunnel, and the
+	// request would be logged.
+	minOutageDuration := 2 * time.Second
+	var outageNetworkState *testOutageNetworkState
+	var reconnectDuration time.Duration
+
+	if runConfig.doNetworkOutageReconnect {
+		if !doClientTactics {
+			t.Fatalf("invalid test run configuration")
+		}
+
+		outageNetworkState = &testOutageNetworkState{
+			networkID:         networkID,
+			minOutageDuration: minOutageDuration,
+		}
+		clientConfig.NetworkConnectivityChecker = outageNetworkState
+		clientConfig.NetworkIDGetter = outageNetworkState
+	}
 
 	if runConfig.inspectFlows || runConfig.lengthStructureCheck {
 		trueVal := true
@@ -3024,6 +3100,65 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 	p.Signal(syscall.SIGUSR2)
 	time.Sleep(1 * time.Second)
 
+	// Test: when the network goes down and the tunnel is reestablished after
+	// the network is restored, the client uses its stored tactics and makes
+	// no tactics request, and the time spent with no network is excluded
+	// from establishment_duration.
+	//
+	// While the network is down, the client's network ID is "UNKNOWN", for
+	// which there are no stored tactics. There are stored tactics for the
+	// network ID that is reported once the network is restored.
+
+	expectedTacticsRequestLogCount := tacticsRequestLogCount.Load()
+
+	if runConfig.doNetworkOutageReconnect {
+
+		if expectedTacticsRequestLogCount == 0 {
+			t.Fatalf("missing initial tactics request log")
+		}
+
+		select {
+		case <-tunnelsEstablished:
+		default:
+		}
+
+		// establishment_duration is reported in the connected request,
+		// which has no client notice. Clear last_connected so that the
+		// server logs unique_user for the reconnected tunnel's connected
+		// request, and wait for that log before stopping the client.
+		err := psiphon.SetKeyValue("lastConnected", "")
+		if err != nil {
+			t.Fatalf("SetKeyValue failed: %s", err)
+		}
+		networkOutageStarted.Store(true)
+
+		outageNetworkState.goDown()
+		controller.NetworkChanged()
+
+		reconnectTimeoutSignal := make(chan struct{})
+		reconnectTimer := time.AfterFunc(
+			30*time.Second, func() { close(reconnectTimeoutSignal) })
+		defer reconnectTimer.Stop()
+
+		waitOnNotification(
+			t, tunnelsEstablished, reconnectTimeoutSignal,
+			"reconnect tunnel established timeout exceeded")
+
+		restoredTime, ok := outageNetworkState.getRestoredTime()
+		if !ok {
+			t.Fatalf("tunnel established during network outage")
+		}
+
+		// reconnectDuration is the time from when the network was restored
+		// until the tunnel was observed as established, which is at least
+		// the time the client spent establishing with network connectivity.
+		reconnectDuration = time.Since(restoredTime)
+
+		waitOnNotification(
+			t, reconnectedUniqueUserLog, reconnectTimeoutSignal,
+			"reconnect connected request timeout exceeded")
+	}
+
 	// Shutdown to ensure logs/notices are flushed
 
 	stopClient()
@@ -3120,6 +3255,53 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 		}
 	default:
 		t.Fatalf("missing server tunnel log")
+	}
+
+	if runConfig.doNetworkOutageReconnect {
+
+		select {
+		case logFields := <-reconnectedServerTunnelLog:
+			// establishment_duration is logged as a string in JSON logs and
+			// as a number in protobuf logs.
+			var establishmentDuration float64
+			switch v := logFields["establishment_duration"].(type) {
+			case float64:
+				establishmentDuration = v
+			case string:
+				var err error
+				establishmentDuration, err = strconv.ParseFloat(v, 64)
+				if err != nil {
+					t.Fatalf("invalid reconnected establishment_duration: %v", v)
+				}
+			default:
+				t.Fatalf("missing reconnected establishment_duration")
+			}
+			// With the network outage excluded, establishment_duration is
+			// no more than reconnectDuration, apart from the brief time
+			// before the client starts waiting for network connectivity.
+			// Without excluding the outage, establishment_duration also
+			// includes the outage, which is at least minOutageDuration. The
+			// allowance is between these, and the check doesn't depend on
+			// how long the tunnel takes to establish.
+			allowance := minOutageDuration / 2
+			limit := float64((reconnectDuration + allowance) / time.Millisecond)
+			if establishmentDuration > limit {
+				// Not fatal, so that the tactics request count check below
+				// also runs.
+				t.Errorf(
+					"unexpected reconnected establishment_duration: %v, limit %v",
+					establishmentDuration, limit)
+			}
+		default:
+			t.Fatalf("missing reconnected server tunnel log")
+		}
+
+		count := tacticsRequestLogCount.Load()
+		if count != expectedTacticsRequestLogCount {
+			t.Fatalf(
+				"unexpected tactics request count: %d, expected %d",
+				count, expectedTacticsRequestLogCount)
+		}
 	}
 
 	if expectUniqueUser {
@@ -3406,10 +3588,10 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 		steeringIPCacheField := controllerStruct.FieldByName("steeringIPCache")
 		steeringIPCacheField = reflect.NewAt(
 			steeringIPCacheField.Type(), unsafe.Pointer(steeringIPCacheField.UnsafeAddr())).Elem()
-		steeringIPCache := steeringIPCacheField.Interface().(*lrucache.Cache)
+		steeringIPCache := steeringIPCacheField.Interface().(*lrucache.LRUCache[string, string])
 
-		if steeringIPCache.ItemCount() != 1 {
-			t.Fatalf("unexpected steering IP cache size: %d", steeringIPCache.ItemCount())
+		if steeringIPCache.EstimatedSize() != 1 {
+			t.Fatalf("unexpected steering IP cache size: %d", steeringIPCache.EstimatedSize())
 		}
 
 		key := fmt.Sprintf(
@@ -3423,7 +3605,7 @@ func runServer(t *testing.T, runConfig *runServerConfig) {
 			t.Fatalf("no entry for steering IP cache key: %s", key)
 		}
 
-		if entry.(string) != testSteeringIP {
+		if entry != testSteeringIP {
 			t.Fatalf("unexpected cached steering IP: %v", entry)
 		}
 	}
@@ -3461,6 +3643,61 @@ type networkConnectivityChecker struct {
 
 func (c *networkConnectivityChecker) HasNetworkConnectivity() int {
 	return 1
+}
+
+// testOutageNetworkState is a network connectivity checker and network ID
+// getter that simulates a network outage. After goDown is called, the
+// network is down: HasNetworkConnectivity reports no connectivity and
+// GetNetworkID returns "UNKNOWN". The network is restored by the first
+// HasNetworkConnectivity call made after minOutageDuration has elapsed, so
+// the outage ends when the client checks, without a sleep in the test.
+type testOutageNetworkState struct {
+	networkID         string
+	minOutageDuration time.Duration
+
+	mutex        sync.Mutex
+	down         bool
+	downTime     time.Time
+	restoredTime time.Time
+}
+
+func (s *testOutageNetworkState) goDown() {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.down = true
+	s.downTime = time.Now()
+	s.restoredTime = time.Time{}
+}
+
+// getRestoredTime returns the time the network was restored after goDown,
+// and false when the network is still down.
+func (s *testOutageNetworkState) getRestoredTime() (time.Time, bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.restoredTime, !s.down && !s.restoredTime.IsZero()
+}
+
+func (s *testOutageNetworkState) HasNetworkConnectivity() int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if !s.down {
+		return 1
+	}
+	if time.Since(s.downTime) < s.minOutageDuration {
+		return 0
+	}
+	s.down = false
+	s.restoredTime = time.Now()
+	return 1
+}
+
+func (s *testOutageNetworkState) GetNetworkID() string {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.down {
+		return "UNKNOWN"
+	}
+	return s.networkID
 }
 
 func protoToLogFields(msg proto.Message, logFields map[string]interface{}, runConfig *runServerConfig) {
@@ -4189,6 +4426,14 @@ func checkExpectedServerTunnelLogFields(
 		if !strings.HasPrefix(tlsVersion, protocol.TLS_VERSION_12) &&
 			!strings.HasPrefix(tlsVersion, protocol.TLS_VERSION_13) {
 			return fmt.Errorf("unexpected tls_version '%s'", fields["tls_version"])
+		}
+
+		// The server must retain its RSA certificate and resume TLS 1.2
+		// obfuscated session tickets.
+		if runConfig.useECDSACerts &&
+			protocol.TunnelProtocolUsesObfuscatedSessionTickets(clientTunnelProtocol) &&
+			fmt.Sprintf("%v", fields["tls_did_resume"]) != "true" {
+			return fmt.Errorf("unexpected tls_did_resume '%v'", fields["tls_did_resume"])
 		}
 	}
 
@@ -5254,7 +5499,6 @@ func paveTrafficRulesFile(
             "MeekRateLimiterHistorySize" : 10,
             "MeekRateLimiterThresholdSeconds" : 1,
             "MeekRateLimiterGarbageCollectionTriggerCount" : 1,
-            "MeekRateLimiterReapHistoryFrequencySeconds" : 1,
             "MeekRateLimiterRegions" : []
         },
         "FilteredRules" : [
@@ -5684,7 +5928,7 @@ func generateInproxyTestConfig(
 	brokerFrontingHostName := values.GetHostName()
 
 	brokerServerCertificate, brokerServerPrivateKey, brokerVerifyPin, err :=
-		common.GenerateWebServerCertificate(brokerFrontingHostName)
+		common.GenerateWebServerCertificate(brokerFrontingHostName, false)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

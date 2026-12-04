@@ -31,6 +31,8 @@ import (
 	std_errors "errors"
 	"io"
 	"io/ioutil"
+	"iter"
+	"maps"
 	"net"
 	"net/http"
 	"runtime"
@@ -42,6 +44,7 @@ import (
 
 	psiphon_tls "github.com/Psiphon-Labs/psiphon-tls"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
+	lrucache "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/cache"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/inproxy"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/monotime"
@@ -52,7 +55,6 @@ import (
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/tactics"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/transforms"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/values"
-	lrucache "github.com/cognusion/go-cache-lru"
 	"github.com/minio/crc64nvme"
 	"golang.org/x/crypto/nacl/box"
 	"golang.org/x/time/rate"
@@ -101,6 +103,7 @@ const (
 	MEEK_DEFAULT_POOL_BUFFER_CLIENT_LIMIT            = 32
 	MEEK_ENDPOINT_MAX_REQUEST_PAYLOAD_LENGTH         = 65536
 	MEEK_MAX_SESSION_COUNT                           = 1000000
+	MEEK_REAP_SESSIONS_CHUNK_SIZE                    = 1000
 )
 
 // MeekServer implements the meek protocol, which tunnels TCP traffic (in the case of Psiphon,
@@ -136,7 +139,7 @@ type MeekServer struct {
 	sessions                        map[string]*meekSession
 	bufferPool                      *CachedResponseBufferPool
 	rateLimitLock                   sync.Mutex
-	rateLimitHistory                *lrucache.Cache
+	rateLimitHistory                *lrucache.LRUCache[string, *rate.Limiter]
 	rateLimitCount                  int
 	rateLimitSignalGC               chan struct{}
 	normalizer                      *transforms.HTTPNormalizerListener
@@ -225,13 +228,13 @@ func NewMeekServer(
 		bufferPoolClientLimit = support.Config.MeekCachedResponsePoolBufferClientLimit
 	}
 
-	_, thresholdSeconds, _, _, _, _, _, _, reapFrequencySeconds, maxEntries :=
+	_, thresholdSeconds, _, _, _, _, _, _, maxEntries :=
 		support.TrafficRulesSet.GetMeekRateLimiterConfig()
 
-	rateLimitHistory := lrucache.NewWithLRU(
-		time.Duration(thresholdSeconds)*time.Second,
-		time.Duration(reapFrequencySeconds)*time.Second,
-		maxEntries)
+	rateLimitHistory := lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, *rate.Limiter]{
+		DefaultTTL: time.Duration(thresholdSeconds) * time.Second,
+		MaxEntries: maxEntries,
+	})
 
 	bufferPool := NewCachedResponseBufferPool(
 		bufferLength, bufferCount, bufferPoolClientLimit)
@@ -367,6 +370,11 @@ func NewMeekServer(
 				ObfuscationRootSecret:            obfuscationRootSecret,
 				ObfuscationAntiReplayHistorySize: support.Config.InproxyObfuscationAntiReplayHistorySize,
 				ServerEntrySignaturePublicKey:    support.Config.InproxyBrokerServerEntrySignaturePublicKey,
+				PendingSessionsMaxSize:           support.Config.InproxyBrokerPendingSessionsMaxSize,
+				ClientSessionsMaxSize:            support.Config.InproxyBrokerClientSessionsMaxSize,
+				ClientSessionsTTL:                time.Duration(support.Config.InproxyBrokerClientSessionsTTLSeconds) * time.Second,
+				ProxyServerSessionsMaxSize:       support.Config.InproxyBrokerProxyServerSessionsMaxSize,
+				ProxyServerSessionsTTL:           time.Duration(support.Config.InproxyBrokerProxyServerSessionsTTLSeconds) * time.Second,
 			})
 		if err != nil {
 			return nil, errors.Trace(err)
@@ -506,10 +514,10 @@ func (server *MeekServer) Run() error {
 	default:
 	}
 
-	// deleteExpiredSessions calls deleteSession which may block waiting
-	// for active request handlers to complete; timely shutdown requires
-	// stopping the listener and closing all existing connections before
-	// awaiting the reaperWaitGroup.
+	// deleteExpiredSessions may block waiting for active request handlers
+	// to complete; timely shutdown requires stopping the listener and
+	// closing all existing connections before awaiting the
+	// reaperWaitGroup.
 
 	server.listener.Close()
 	server.openConns.CloseAll()
@@ -751,6 +759,18 @@ func (server *MeekServer) ServeHTTP(responseWriter http.ResponseWriter, request 
 
 	requestNumber := session.requestCount.Add(1)
 
+	// Any error response is sent after session.lock is released. When not
+	// fronted, handleError writes directly to the client connection, which
+	// may block for up to httpClientIOTimeout, and holding session.lock for
+	// that duration would delay session.delete. This defer is registered
+	// before the lock is acquired, so it runs after the lock is released.
+	sendErrorResponse := false
+	defer func() {
+		if sendErrorResponse {
+			server.handleError(responseWriter, request)
+		}
+	}()
+
 	// Wait for the existing request to complete.
 	session.lock.Lock()
 	defer session.lock.Unlock()
@@ -776,18 +796,30 @@ func (server *MeekServer) ServeHTTP(responseWriter http.ResponseWriter, request 
 		return
 	}
 
-	// If the session expired and was deleted while this request was waiting,
+	// If deletion of the session began while this request was waiting,
 	// discard this request. The session is no longer valid, and the final call
-	// to session.cachedResponse.Reset may have already occured, so any further
-	// session.cachedResponse access may deplete resources (fail to refill the pool).
-	if session.deleted {
-		server.handleError(responseWriter, request)
+	// to session.cachedResponse.Reset has either occurred or is pending, so any
+	// further session.cachedResponse access may deplete resources (fail to
+	// refill the pool).
+	if !session.startRequest(responseWriter, request.Body) {
+		sendErrorResponse = true
 		return
 	}
+	defer session.finishRequest()
+
+	// Request body reads and response body writes go through
+	// session.requestIO, which tracks when this handler is in HTTP I/O.
+	// session.delete only interrupts I/O that is in progress, and no new
+	// I/O starts once deletion has begun.
+	sessionIO := &session.requestIO
 
 	// pumpReads causes a TunnelServer/SSH goroutine blocking on a Read to
 	// read the request body as upstream traffic.
+	//
 	// TODO: run pumpReads and pumpWrites concurrently?
+	// Note that session.inIO assumes at most one sessionIO Read or Write
+	// is in progress at a time. If the pumps run concurrently, inIO must
+	// become a counter, or session.delete may skip interrupting I/O.
 
 	// pumpReads checksums the request payload and skips relaying it when
 	// it matches the immediately previous request payload. This allows
@@ -797,7 +829,7 @@ func (server *MeekServer) ServeHTTP(responseWriter http.ResponseWriter, request 
 	//
 	// pumpReads also handles discarding meek request payload padding.
 
-	requestSize, allowCachedResponse, err := session.clientConn.pumpReads(request.Body)
+	requestSize, allowCachedResponse, err := session.clientConn.pumpReads(sessionIO)
 	if err != nil {
 		if err != io.EOF {
 			// Debug since errors such as "i/o timeout" occur during normal operation;
@@ -876,8 +908,8 @@ func (server *MeekServer) ServeHTTP(responseWriter http.ResponseWriter, request 
 
 		if !session.cachedResponse.HasPosition(position) {
 			greaterThanSwapInt64(&session.metricCachedResponseMissPosition, int64(position))
-			server.handleError(responseWriter, request)
 			session.delete(true)
+			sendErrorResponse = true
 			return
 		}
 
@@ -886,7 +918,7 @@ func (server *MeekServer) ServeHTTP(responseWriter http.ResponseWriter, request 
 		// TODO: cachedResponse can now start releasing extended buffers, as
 		// response bytes before "position" will never be requested again?
 
-		responseSize, responseError = session.cachedResponse.CopyFromPosition(position, responseWriter)
+		responseSize, responseError = session.cachedResponse.CopyFromPosition(position, sessionIO)
 		greaterThanSwapInt64(&session.metricPeakCachedResponseHitSize, int64(responseSize))
 
 		// The client may again fail to receive the payload and may again
@@ -903,7 +935,7 @@ func (server *MeekServer) ServeHTTP(responseWriter http.ResponseWriter, request 
 		// io.MultiWriter: a Write() to the MultiWriter writes first
 		// to the cache, and then to the response writer. So if the
 		// write to the response writer fails, the payload is cached.
-		multiWriter := io.MultiWriter(session.cachedResponse, responseWriter)
+		multiWriter := io.MultiWriter(session.cachedResponse, sessionIO)
 
 		// The client expects 206, not 200, whenever it sets a Range header,
 		// which it may do even when no cached response is prepared.
@@ -1400,7 +1432,7 @@ func (server *MeekServer) rateLimit(
 		ISPs,
 		ASNs,
 		cities,
-		GCTriggerCount, _, _ :=
+		GCTriggerCount, _ :=
 		server.support.TrafficRulesSet.GetMeekRateLimiterConfig()
 
 	if historySize == 0 {
@@ -1442,16 +1474,14 @@ func (server *MeekServer) rateLimit(
 
 	rateLimitIP := common.GetRateLimitIP(clientIP)
 
-	// go-cache-lru is safe for concurrent access, but lacks an atomic
-	// compare-and-set type operations to check if an entry exists before
-	// adding a new one. This mutex ensures the Get and Add are atomic
-	// (as well as synchronizing access to rateLimitCount).
+	// This mutex protects rateLimitCount and the lookup and creation of
+	// rate limiters.
 	server.rateLimitLock.Lock()
 
 	var rateLimiter *rate.Limiter
 	entry, ok := server.rateLimitHistory.Get(rateLimitIP)
 	if ok {
-		rateLimiter = entry.(*rate.Limiter)
+		rateLimiter = entry
 	} else {
 
 		// Set bursts to 1, which is appropriate for new meek tunnels and
@@ -1500,63 +1530,91 @@ func (server *MeekServer) rateLimitWorker() {
 	}
 }
 
-func (server *MeekServer) deleteSession(sessionID string) {
-
-	// Don't obtain the server.sessionsLock write lock until modifying
-	// server.sessions, as the session.delete can block for up to
-	// MEEK_HTTP_CLIENT_IO_TIMEOUT. Allow new sessions to be added
-	// concurrently.
-	//
-	// Since a lock isn't held for the duration, concurrent calls to
-	// deleteSession with the same sessionID could happen; this is
-	// not expected since only the reaper goroutine calls deleteExpiredSessions
-	// (and in any case concurrent execution of the ok block is not an issue).
-	server.sessionsLock.RLock()
-	session, ok := server.sessions[sessionID]
-	server.sessionsLock.RUnlock()
-
-	if ok {
-		session.delete(false)
-
-		server.sessionsLock.Lock()
-		delete(server.sessions, sessionID)
-		server.sessionsLock.Unlock()
-	}
-}
-
 func (server *MeekServer) deleteExpiredSessions() {
 
-	// A deleteSession call may block for up to MEEK_HTTP_CLIENT_IO_TIMEOUT,
-	// so grab a snapshot list of expired sessions and do not hold a lock for
-	// the duration of deleteExpiredSessions. This allows new sessions to be
-	// added concurrently.
+	// server.sessions is processed in chunks of
+	// MEEK_REAP_SESSIONS_CHUNK_SIZE sessions, so that server.sessionsLock is
+	// held only briefly, and requests and new sessions are not delayed. For
+	// each chunk:
 	//
-	// New sessions added after the snapshot is taken will be checked for
-	// expiry on subsequent periodic calls to deleteExpiredSessions.
+	// 1. With the read lock held, find the expired sessions.
+	// 2. With no lock held, delete the expired sessions, concurrently, and
+	//    wait for the deletes to complete. session.delete waits for any
+	//    active request handler to return. It interrupts in-progress HTTP
+	//    I/O, so the wait is expected to be brief; if an interruption
+	//    fails, it can last up to MEEK_HTTP_CLIENT_IO_TIMEOUT.
+	// 3. With the write lock held, remove the deleted sessions from
+	//    server.sessions.
 	//
-	// To avoid long delays in releasing resources, individual deletes are
-	// performed concurrently.
+	// As each chunk waits for its deletes to complete, a slow delete delays
+	// the processing of the remaining chunks.
+	//
+	// A pull iterator allows the range over server.sessions to be paused
+	// while the lock is released. As with any range over a map, sessions
+	// removed in the meantime are not returned, and sessions added in the
+	// meantime may or may not be returned; new sessions that are not
+	// returned will be checked for expiry on subsequent periodic calls to
+	// deleteExpiredSessions. server.sessions is accessed only within next,
+	// which is called only with the read lock held.
 
-	server.sessionsLock.Lock()
-	expiredSessionIDs := make([]string, 0)
-	for sessionID, session := range server.sessions {
-		if session.expired() {
-			expiredSessionIDs = append(expiredSessionIDs, sessionID)
-		}
+	type expiredSession struct {
+		sessionID string
+		session   *meekSession
+		deleted   bool
 	}
-	server.sessionsLock.Unlock()
+	var expiredSessions [MEEK_REAP_SESSIONS_CHUNK_SIZE]expiredSession
+	var deleteWaitGroup sync.WaitGroup
 
 	start := time.Now()
 
-	deleteWaitGroup := new(sync.WaitGroup)
-	for _, sessionID := range expiredSessionIDs {
-		deleteWaitGroup.Add(1)
-		go func(sessionID string) {
-			defer deleteWaitGroup.Done()
-			server.deleteSession(sessionID)
-		}(sessionID)
+	next, stop := iter.Pull2(maps.All(server.sessions))
+	defer stop()
+
+	for done := false; !done; {
+
+		expired := expiredSessions[:0]
+
+		server.sessionsLock.RLock()
+		for i := 0; i < MEEK_REAP_SESSIONS_CHUNK_SIZE; i++ {
+			sessionID, session, ok := next()
+			if !ok {
+				done = true
+				break
+			}
+			if session.expired() {
+				expired = append(expired,
+					expiredSession{sessionID: sessionID, session: session})
+			}
+		}
+		server.sessionsLock.RUnlock()
+
+		if len(expired) == 0 {
+			continue
+		}
+
+		// Expiry is re-checked, as the session may have resumed activity
+		// since it was found to be expired. A session that resumes after
+		// this check is still deleted, and its request receives an error
+		// response; a later expiry check would not change that for a
+		// client that has been silent for maxSessionStaleness.
+
+		for i := range expired {
+			deleteWaitGroup.Add(1)
+			go func(expired *expiredSession) {
+				defer deleteWaitGroup.Done()
+				expired.deleted = expired.session.deleteIfExpired()
+			}(&expired[i])
+		}
+		deleteWaitGroup.Wait()
+
+		server.sessionsLock.Lock()
+		for i := range expired {
+			if expired[i].deleted {
+				delete(server.sessions, expired[i].sessionID)
+			}
+		}
+		server.sessionsLock.Unlock()
 	}
-	deleteWaitGroup.Wait()
 
 	log.WithTraceFields(
 		LogFields{"elapsed time": time.Since(start)}).Debug("deleted expired sessions")
@@ -1645,7 +1703,8 @@ func (server *MeekServer) getMeekCookiePayload(
 	return payload, nil
 }
 
-func (server *MeekServer) getWebServerCertificate() ([]byte, []byte, error) {
+func (server *MeekServer) getWebServerCertificate(
+	useECDSA bool) ([]byte, []byte, error) {
 
 	var certificate, privateKey string
 
@@ -1655,7 +1714,8 @@ func (server *MeekServer) getWebServerCertificate() ([]byte, []byte, error) {
 
 	} else {
 		var err error
-		certificate, privateKey, _, err = common.GenerateWebServerCertificate(values.GetHostName())
+		certificate, privateKey, _, err = common.GenerateWebServerCertificate(
+			values.GetHostName(), useECDSA)
 		if err != nil {
 			return nil, nil, errors.Trace(err)
 		}
@@ -1668,7 +1728,8 @@ func (server *MeekServer) getWebServerCertificate() ([]byte, []byte, error) {
 // listener.
 func (server *MeekServer) makeFrontedMeekTLSConfig() (*tls.Config, error) {
 
-	certificate, privateKey, err := server.getWebServerCertificate()
+	certificate, privateKey, err := server.getWebServerCertificate(
+		server.support.Config.UseECDSAWebServerCertificates)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -1726,7 +1787,14 @@ func (server *MeekServer) makeFrontedMeekTLSConfig() (*tls.Config, error) {
 func (server *MeekServer) makeDirectMeekTLSConfig(
 	useObfuscatedSessionTickets bool) (*psiphon_tls.Config, error) {
 
-	certificate, privateKey, err := server.getWebServerCertificate()
+	// TLS 1.2 obfuscated session tickets specify an ECDHE-RSA cipher suite,
+	// which is hardcoded in existing clients. With an ECDSA certificate, the
+	// server rejects the ticket and performs a full handshake, so always use
+	// RSA.
+	useECDSA := server.support.Config.UseECDSAWebServerCertificates &&
+		!useObfuscatedSessionTickets
+
+	certificate, privateKey, err := server.getWebServerCertificate(useECDSA)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -2313,7 +2381,6 @@ type meekSession struct {
 	metricCachedResponseMissPosition atomic.Int64
 	metricUnderlyingConnCount        atomic.Int64
 	lock                             sync.Mutex
-	deleted                          bool
 	underlyingConn                   net.Conn
 	clientConn                       *meekConn
 	meekProtocolVersion              int
@@ -2324,6 +2391,78 @@ type meekSession struct {
 	httpVersion                      string
 	requestPaddingState              *protocol.MeekPayloadPaddingState
 	responsePaddingState             *protocol.MeekPayloadPaddingState
+
+	requestMutex   sync.Mutex
+	deleted        bool
+	responseWriter http.ResponseWriter
+	inIO           bool
+	requestIO      meekSessionIO
+}
+
+// startRequest is called with session.lock held.
+func (session *meekSession) startRequest(
+	responseWriter http.ResponseWriter, requestBody io.Reader) bool {
+
+	session.requestMutex.Lock()
+	defer session.requestMutex.Unlock()
+	if session.deleted {
+		return false
+	}
+	session.responseWriter = responseWriter
+	// requestIO is embedded in the session to avoid a per-request allocation.
+	session.requestIO = meekSessionIO{
+		session: session, reader: requestBody, writer: responseWriter}
+	return true
+}
+
+func (session *meekSession) finishRequest() {
+	session.requestMutex.Lock()
+	session.responseWriter = nil
+	session.requestIO = meekSessionIO{}
+	session.requestMutex.Unlock()
+}
+
+// startIO is called by the active request handler before each request body
+// read or response body write. It returns false once deletion has begun, in
+// which case the handler must not start the I/O.
+func (session *meekSession) startIO() bool {
+	session.requestMutex.Lock()
+	defer session.requestMutex.Unlock()
+	if session.deleted {
+		return false
+	}
+	session.inIO = true
+	return true
+}
+
+func (session *meekSession) finishIO() {
+	session.requestMutex.Lock()
+	session.inIO = false
+	session.requestMutex.Unlock()
+}
+
+// meekSessionIO wraps the request body and response writer of the active
+// request handler, marking each Read and Write as in-progress HTTP I/O.
+type meekSessionIO struct {
+	session *meekSession
+	reader  io.Reader
+	writer  io.Writer
+}
+
+func (sessionIO *meekSessionIO) Read(p []byte) (int, error) {
+	if !sessionIO.session.startIO() {
+		return 0, errors.Trace(errMeekConnectionHasClosed)
+	}
+	defer sessionIO.session.finishIO()
+	return sessionIO.reader.Read(p)
+}
+
+func (sessionIO *meekSessionIO) Write(p []byte) (int, error) {
+	if !sessionIO.session.startIO() {
+		return 0, errors.Trace(errMeekConnectionHasClosed)
+	}
+	defer sessionIO.session.finishIO()
+	return sessionIO.writer.Write(p)
 }
 
 func (session *meekSession) touch() {
@@ -2341,46 +2480,75 @@ func (session *meekSession) expired() bool {
 		session.clientConn.meekServer.maxSessionStaleness
 }
 
+// deleteIfExpired deletes the session if it is expired, and returns whether
+// the session was deleted. See deleteExpiredSessions.
+func (session *meekSession) deleteIfExpired() bool {
+	if !session.expired() {
+		return false
+	}
+	session.delete(false)
+	return true
+}
+
 // delete releases all resources allocated by a session.
 func (session *meekSession) delete(haveLock bool) {
 
-	// TODO: close the persistent HTTP client connection, if one exists?
-
-	// This final call session.cachedResponse.Reset releases shared resources.
+	// This final call to session.cachedResponse.Reset releases shared resources.
 	//
-	// This call requires exclusive access. session.lock is be obtained before
+	// This call requires exclusive access. session.lock must be obtained before
 	// calling session.cachedResponse.Reset. Once the lock is obtained, no
 	// request for this session is being processed concurrently, and pending
 	// requests will block at session.lock.
 	//
 	// This logic assumes that no further session.cachedResponse access occurs,
 	// or else resources may deplete (buffers won't be returned to the pool).
-	// These requirements are achieved by obtaining the lock, setting
-	// session.deleted, and any subsequent request handlers checking
-	// session.deleted immediately after obtaining the lock.
+	// Setting session.deleted before waiting for session.lock prevents new
+	// requests from starting. Acquiring session.lock ensures the active
+	// request has finished before the final Reset.
 	//
-	// session.lock.Lock may block for up to MEEK_HTTP_CLIENT_IO_TIMEOUT,
-	// the timeout for any active request handler processing a session
-	// request.
-	//
-	// When the lock must be acquired, clientConn.Close is called first, to
-	// interrupt any existing request handler blocking on pumpReads or pumpWrites.
+	// Interrupt any in-progress HTTP I/O before waiting for session.lock.
+	// requestMutex synchronizes interruption with request registration, I/O
+	// start/finish, and handler return. When the handler is not in HTTP I/O,
+	// clientConn.Close unblocks pumpReads/pumpWrites and startIO prevents
+	// further I/O, so no deadline is set. For HTTP/1 the deadlines apply to
+	// the whole underlying connection, which net/http then closes. When
+	// fronted, that persistent connection is preserved unless the handler
+	// is in a Read or Write at this moment. That I/O is not necessarily
+	// stalled, but for an expired session the active request has been in
+	// progress for at least maxSessionStaleness with no newer request
+	// arriving, so it is either stalled or progressing slowly for a client
+	// that is no longer polling.
+
+	var err error
+	session.requestMutex.Lock()
+	session.deleted = true
+	if !haveLock && session.inIO {
+		controller := http.NewResponseController(session.responseWriter)
+		deadline := time.Now().Add(-time.Second)
+		err = std_errors.Join(
+			controller.SetReadDeadline(deadline),
+			controller.SetWriteDeadline(deadline))
+	}
+	session.requestMutex.Unlock()
+	if err != nil && !std_errors.Is(err, net.ErrClosed) {
+		// Logged at Warning since, when the interruption fails, the
+		// session.lock.Lock below may block until the in-progress I/O
+		// times out. Deadline errors include only the local address.
+		// Closed connection errors are ignored, as I/O on a closed
+		// connection fails without the interruption.
+		log.WithTraceFields(LogFields{"error": err}).Warning("interrupt request failed")
+	}
 
 	session.clientConn.Close()
 
 	if !haveLock {
 		session.lock.Lock()
+		defer session.lock.Unlock()
 	}
 
 	// Release all extended buffers back to the pool.
 	// session.cachedResponse.Reset is not safe for concurrent calls.
 	session.cachedResponse.Reset()
-
-	session.deleted = true
-
-	if !haveLock {
-		session.lock.Unlock()
-	}
 }
 
 // GetMetrics implements the common.MetricsSource interface.

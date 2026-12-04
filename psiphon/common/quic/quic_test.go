@@ -90,7 +90,7 @@ func TestIETFQUICExporterAndPin(t *testing.T) {
 	defer cancel()
 
 	certificate, privateKey, verifyPin, err :=
-		common.GenerateWebServerCertificate("localhost")
+		common.GenerateWebServerCertificate("localhost", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,6 +113,7 @@ func TestIETFQUICExporterAndPin(t *testing.T) {
 		obfuscationKey,
 		nil,
 		&tlsCertificate,
+		false,
 		false,
 		false)
 	if err != nil {
@@ -236,7 +237,7 @@ func TestIETFQUICExporterAndPin(t *testing.T) {
 	// Test: an incorrect pin is rejected even with a cached session.
 
 	_, _, wrongVerifyPin, err :=
-		common.GenerateWebServerCertificate("localhost")
+		common.GenerateWebServerCertificate("localhost", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +266,7 @@ func TestIETFQUICEarlyResumptionMetrics(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	certificate, privateKey, _, err := common.GenerateWebServerCertificate("localhost")
+	certificate, privateKey, _, err := common.GenerateWebServerCertificate("localhost", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +445,8 @@ func runQUIC(
 		nil,
 		nil,
 		enableGQUIC,
-		true)
+		true,
+		false)
 	if err != nil {
 		t.Fatalf("Listen failed: %s", err)
 	}
@@ -856,14 +858,6 @@ func checkDanglingGoroutines(
 					break
 				}
 
-				// This goroutine, created by Listener.clientRandomHistory,
-				// terminates nondeterministically, based on garbage
-				// collection. Skip it.
-				if strings.Contains(funcNames[i], "go-cache-lru.(*janitor).Run") {
-					skip = true
-					break
-				}
-
 				for _, expected := range expectedDanglingGoroutines {
 					if strings.Contains(funcNames[i], expected) {
 						isExpected = true
@@ -934,7 +928,8 @@ func TestQUICPeerLimits(t *testing.T) {
 		nil,
 		nil,
 		false,
-		true)
+		true,
+		false)
 	if err != nil {
 		t.Fatalf("Listen failed: %s", err)
 	}
@@ -1303,7 +1298,8 @@ func TestQUICInitialWithoutClientHello(t *testing.T) {
 		nil,
 		nil,
 		false,
-		true)
+		true,
+		false)
 	if err != nil {
 		t.Fatalf("Listen failed: %s", err)
 	}
