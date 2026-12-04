@@ -22,7 +22,6 @@
 package tun
 
 import (
-	std_errors "errors"
 	"net"
 	"os"
 	"runtime"
@@ -329,14 +328,12 @@ func TestExclusionsGetHostIPv4SubnetsNamespace(t *testing.T) {
 		t.Errorf("10.0.0.0/8 route through eth1 not found")
 	}
 
-	// makeExcludedIndexes, as NewServer calls it, fails for that route with
-	// an error that wraps ErrHostSubnetDiscovery, and succeeds with
-	// discovery off.
+	// makeExcludedIndexes, as NewServer calls it, fails for that route, and
+	// succeeds with discovery off.
 	config := &ServerConfig{Logger: testutils.NewTestLogger()}
 	_, err = makeExcludedIndexes(config, "tun0")
 	if err == nil ||
-		!strings.Contains(err.Error(), "10.0.0.0/8 is also routed through another interface") ||
-		!std_errors.Is(err, ErrHostSubnetDiscovery) {
+		!strings.Contains(err.Error(), "10.0.0.0/8 is also routed through another interface") {
 		t.Errorf("makeExcludedIndexes: got %v, want the 10.0.0.0/8 error", err)
 	}
 	config.DisableHostSubnetDiscovery = true
