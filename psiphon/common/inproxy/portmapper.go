@@ -88,6 +88,7 @@ func newPortMapper(
 		if !p.client.HaveMapping() {
 			// The port mapping is already gone, and no other attempt
 			// follows, so no address will be delivered.
+			portMappingLogger("port mapping no longer available")
 			p.signalFailed()
 			return
 		}

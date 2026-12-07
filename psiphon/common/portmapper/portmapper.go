@@ -242,6 +242,11 @@ type Client struct {
 	knownRequestTimeout time.Duration
 	silenceDeadline     time.Duration
 
+	// lifetimeSec, if non-zero, is the mapping lifetime to ask the gateway
+	// for, in place of the default; see mappingLifetimeSec. It is set
+	// before the Client is first used.
+	lifetimeSec uint32
+
 	mu sync.Mutex // guards following, and all fields thereof
 
 	// runningCreate is whether we're currently working on creating
@@ -290,10 +295,6 @@ type Client struct {
 	// the gateway when creating a new mapping (for example, a port persisted
 	// across restarts). It is advisory; see SetPreferredExternalPort.
 	preferredExternalPort uint16
-
-	// lifetimeSec, if non-zero, is the mapping lifetime to ask the gateway
-	// for, in place of the default; see mappingLifetimeSec.
-	lifetimeSec uint32
 
 	mapping mapping // non-nil if we have a mapping
 }
@@ -1418,6 +1419,12 @@ func (c *Client) Probe(ctx context.Context) (res ProbeResult, err error) {
 						c.noteService(protocolPCP, ServiceRefused)
 						continue
 					default:
+						// The service answered, with a result this probe
+						// does not know. Whether it grants mappings is
+						// for a mapping request to find out.
+						c.mu.Lock()
+						c.noteServiceSeenLocked(protocolPCP)
+						c.mu.Unlock()
 						// Fall through to unexpected log line.
 					}
 				}
@@ -1459,6 +1466,9 @@ func (c *Client) Probe(ctx context.Context) (res ProbeResult, err error) {
 				}
 				metricPMPUnhandledResponseCode.Add(1)
 				c.logf("unexpected PMP probe response: %+v", pres)
+				c.mu.Lock()
+				c.noteServiceSeenLocked(protocolPMP)
+				c.mu.Unlock()
 			}
 		}
 	}

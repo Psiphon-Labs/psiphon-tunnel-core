@@ -151,6 +151,7 @@ func (c *Client) Verify(ctx context.Context) (Verification, error) {
 	// Client's. It asks for no particular external port: a preferred port
 	// is meant for the mapping that carries traffic.
 	trial := c.Clone(nil)
+	trial.lifetimeSec = trialMappingLifetimeSec
 	trial.SetLocalPort(localPort)
 	trial.SetPreferredExternalPort(0)
 
@@ -162,7 +163,6 @@ func (c *Client) Verify(ctx context.Context) (Verification, error) {
 			trial.services[p] = ServiceSeen
 		}
 	}
-	trial.lifetimeSec = trialMappingLifetimeSec
 	trial.mu.Unlock()
 
 	// The trial is not cut short when ctx is done, and runs to its end in

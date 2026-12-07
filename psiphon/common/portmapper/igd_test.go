@@ -53,6 +53,10 @@ type TestIGD struct {
 	logf     logf
 	closed   atomic.Bool
 
+	// lastMapLifetimeSec is the lifetime that the last NAT-PMP or PCP
+	// mapping request asked for.
+	lastMapLifetimeSec atomic.Uint32
+
 	// do* will log which packets are sent, but will not reply to unexpected packets.
 
 	opts   TestIGDOptions
@@ -82,6 +86,10 @@ type TestIGDOptions struct {
 	// a not-authorized result instead of granting it.
 	PMPRefuses bool
 	PCPRefuses bool
+
+	// PCPAnnounceResult, if non-zero, is the result code of the PCP
+	// service's replies to discovery.
+	PCPAnnounceResult pcpResultCode
 
 	// StrictVersions makes a gateway that speaks only one of NAT-PMP and
 	// PCP answer a request for the other with an unsupported-version
@@ -176,6 +184,15 @@ func (d *TestIGD) SetPxPHook(fn func()) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.onPxP = fn
+}
+
+// noteMapLifetime records the lifetime a NAT-PMP or PCP mapping request
+// asked for. A request to delete a mapping, which asks for none, is not
+// recorded.
+func (d *TestIGD) noteMapLifetime(lifetimeSec uint32) {
+	if lifetimeSec != 0 {
+		d.lastMapLifetimeSec.Store(lifetimeSec)
+	}
 }
 
 // SetDropMapRequests makes the gateway ignore the next n NAT-PMP or PCP
@@ -335,6 +352,7 @@ func (d *TestIGD) handlePMPQuery(pkt []byte, src netip.AddrPort) {
 		if d.dropMapRequest() {
 			return
 		}
+		d.noteMapLifetime(binary.BigEndian.Uint32(pkt[8:12]))
 		out := make([]byte, 16)
 		out[1] = pmpOpReply | op
 		binary.BigEndian.PutUint16(out[2:], uint16(result))
@@ -378,6 +396,9 @@ func (d *TestIGD) handlePCPQuery(pkt []byte, src netip.AddrPort) {
 		if d.opts.PCPRefuses {
 			resp[3] = byte(pcpCodeNotAuthorized)
 		}
+		if d.opts.PCPAnnounceResult != 0 {
+			resp[3] = byte(d.opts.PCPAnnounceResult)
+		}
 		if _, err := d.pxpConn.WriteTo(resp, net.UDPAddrFromAddrPort(src)); err != nil {
 			d.inc(&d.counters.numFailedWrites)
 		}
@@ -391,6 +412,7 @@ func (d *TestIGD) handlePCPQuery(pkt []byte, src netip.AddrPort) {
 		if !d.doPCP || d.dropMapRequest() {
 			return
 		}
+		d.noteMapLifetime(binary.BigEndian.Uint32(pkt[4:8]))
 		resp := buildPCPMapResponse(pkt)
 		if d.opts.PCPRefuses {
 			resp[3] = byte(pcpCodeNotAuthorized)

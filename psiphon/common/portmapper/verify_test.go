@@ -497,6 +497,63 @@ func TestVerifyProbesAgainWhenNothingAnswers(t *testing.T) {
 	}
 }
 
+// TestVerifyTrialLifetime checks that the trial mapping asks NAT-PMP and
+// PCP for the short trial lifetime, and that an ordinary mapping asks for
+// the default.
+func TestVerifyTrialLifetime(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		pmp, pcp serviceBehavior
+		want     uint32
+	}{
+		{"NAT-PMP", serviceWorks, serviceAbsent, pmpMapLifetimeSec},
+		{"PCP", serviceAbsent, serviceWorks, pcpMapLifetimeSec},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			g := newTestGateway(t, test.pmp, test.pcp, serviceAbsent, false)
+			ctx := context.Background()
+
+			v, err := g.c.Verify(ctx)
+			if err != nil {
+				t.Fatalf("Verify: %v", err)
+			}
+			if !v.Granted() {
+				t.Fatalf("Verify() = %+v, want a granted trial mapping", v)
+			}
+			if got := g.igd.lastMapLifetimeSec.Load(); got != trialMappingLifetimeSec {
+				t.Errorf("trial mapping lifetime = %d s, want %d s", got, trialMappingLifetimeSec)
+			}
+
+			if _, _, err := g.c.createOrGetMapping(ctx); err != nil {
+				t.Fatalf("createOrGetMapping: %v", err)
+			}
+			if got := g.igd.lastMapLifetimeSec.Load(); got != test.want {
+				t.Errorf("mapping lifetime = %d s, want %d s", got, test.want)
+			}
+		})
+	}
+}
+
+// TestVerifyUnexpectedDiscoveryResult checks that a service which answers
+// discovery with a result the probe does not know is still asked for the
+// trial mapping.
+func TestVerifyUnexpectedDiscoveryResult(t *testing.T) {
+	igd, err := NewTestIGD(t, TestIGDOptions{PCP: true, PCPAnnounceResult: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer igd.Close()
+
+	c := newTestClient(t, igd)
+	v, err := c.Verify(context.Background())
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if v.PCP != ServiceGranted {
+		t.Errorf("Verify() = %+v, want PCP granted", v)
+	}
+}
+
 // TestVerifyReleasesTrialMapping checks that the trial mapping is asked for
 // a port other than the client's, without the preferred external port, and
 // is released.
