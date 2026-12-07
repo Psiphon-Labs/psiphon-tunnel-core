@@ -433,6 +433,70 @@ func TestVerifyCancelledReleasesTrialMapping(t *testing.T) {
 	}
 }
 
+// TestVerifySkipsTrialWhenNothingAnswers checks that no trial mapping is
+// requested from a gateway on which no service answered the probe.
+func TestVerifySkipsTrialWhenNothingAnswers(t *testing.T) {
+	g := newTestGateway(t, serviceAbsent, serviceAbsent, serviceAbsent, false)
+
+	v, err := g.c.Verify(context.Background())
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if v != (Verification{}) {
+		t.Errorf("Verify() = %+v, want nothing seen", v)
+	}
+	if got := g.pxpMapRequests(); got != 0 {
+		t.Errorf("mapping requests = %d, want 0", got)
+	}
+}
+
+// TestVerifyOutOfTimeWhileProbing checks that when the caller's deadline
+// cuts the second probe short, Verify reports an error, not a network on
+// which no service answered.
+func TestVerifyOutOfTimeWhileProbing(t *testing.T) {
+	g := newTestGateway(t, serviceAbsent, serviceAbsent, serviceAbsent, false)
+	g.c.discoveryWindow = 200 * time.Millisecond
+
+	// The first probe runs for its whole window, which leaves the second
+	// one half of its own.
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if v, err := g.c.Verify(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Verify() = %+v, %v, want %v", v, err, context.DeadlineExceeded)
+	}
+}
+
+// TestVerifyProbesAgainWhenNothingAnswers checks that a gateway whose
+// replies to the first probe are lost is found by a second probe, and is
+// then asked for the trial mapping.
+func TestVerifyProbesAgainWhenNothingAnswers(t *testing.T) {
+	igd, err := NewTestIGD(t, TestIGDOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer igd.Close()
+
+	// The first probe sends one NAT-PMP and one PCP request. The gateway
+	// starts to answer PCP when the third request arrives. The hook runs on
+	// the goroutine that serves these requests.
+	requests := 0
+	igd.SetPxPHook(func() {
+		requests++
+		if requests == 3 {
+			igd.doPCP = true
+		}
+	})
+
+	c := newTestClient(t, igd)
+	v, err := c.Verify(context.Background())
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if v.PCP != ServiceGranted {
+		t.Errorf("Verify() = %+v, want PCP granted", v)
+	}
+}
+
 // TestVerifyReleasesTrialMapping checks that the trial mapping is asked for
 // a port other than the client's, without the preferred external port, and
 // is released.
@@ -444,8 +508,9 @@ func TestVerifyReleasesTrialMapping(t *testing.T) {
 	defer igd.Close()
 
 	type addRequest struct {
-		ExternalPort uint16 `xml:"NewExternalPort"`
-		InternalPort uint16 `xml:"NewInternalPort"`
+		ExternalPort  uint16 `xml:"NewExternalPort"`
+		InternalPort  uint16 `xml:"NewInternalPort"`
+		LeaseDuration uint32 `xml:"NewLeaseDuration"`
 	}
 	type deleteRequest struct {
 		ExternalPort uint16 `xml:"NewExternalPort"`
@@ -499,6 +564,9 @@ func TestVerifyReleasesTrialMapping(t *testing.T) {
 	}
 	if add.ExternalPort == 4567 {
 		t.Error("the trial mapping asked for the preferred external port")
+	}
+	if add.LeaseDuration != trialMappingLifetimeSec {
+		t.Errorf("trial mapping lease = %d s, want %d s", add.LeaseDuration, trialMappingLifetimeSec)
 	}
 	if del == nil {
 		t.Fatal("the trial mapping was not released")

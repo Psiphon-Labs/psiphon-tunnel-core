@@ -516,7 +516,7 @@ func (c *Client) pmpExchange(
 			return err
 		}
 		_, err := conn.Write(buildPMPRequestMappingPacket(
-			req.internal.Port(), req.prevPort, pmpMapLifetimeSec, req.protocol))
+			req.internal.Port(), req.prevPort, c.mappingLifetimeSec(pmpMapLifetimeSec), req.protocol))
 		return err
 	}
 
@@ -595,7 +595,7 @@ func (c *Client) pcpExchange(
 	// TODO replace wildcardIP here with previous external if known.
 	pkt := buildPCPRequestMappingPacket(
 		req.internal.Addr(), req.internal.Port(), req.prevPort,
-		pcpMapLifetimeSec, wildcardIP, req.pcpNonce, req.protocol)
+		c.mappingLifetimeSec(pcpMapLifetimeSec), wildcardIP, req.pcpNonce, req.protocol)
 	send := func() error {
 		_, err := conn.Write(pkt)
 		return err

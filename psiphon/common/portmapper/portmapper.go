@@ -291,7 +291,20 @@ type Client struct {
 	// across restarts). It is advisory; see SetPreferredExternalPort.
 	preferredExternalPort uint16
 
+	// lifetimeSec, if non-zero, is the mapping lifetime to ask the gateway
+	// for, in place of the default; see mappingLifetimeSec.
+	lifetimeSec uint32
+
 	mapping mapping // non-nil if we have a mapping
+}
+
+// mappingLifetimeSec returns the mapping lifetime, in seconds, to ask the
+// gateway for: defaultSec, unless this Client has a lifetime of its own.
+func (c *Client) mappingLifetimeSec(defaultSec uint32) uint32 {
+	if c.lifetimeSec != 0 {
+		return c.lifetimeSec
+	}
+	return defaultSec
 }
 
 func (c *Client) vlogf(format string, args ...any) {

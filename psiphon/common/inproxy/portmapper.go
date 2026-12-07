@@ -86,6 +86,9 @@ func newPortMapper(
 	// p.client reference within the callback is valid.
 	p.client = probe.client.Clone(func() {
 		if !p.client.HaveMapping() {
+			// The port mapping is already gone, and no other attempt
+			// follows, so no address will be delivered.
+			p.signalFailed()
 			return
 		}
 		p.havePortMappingOnce.Do(func() {

@@ -29,6 +29,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -562,6 +563,49 @@ func TestUPnPDoesNotStarveLaterSteps(t *testing.T) {
 	}
 	if got := mappingTypeOf(c); got != "pmp" {
 		t.Errorf("mapping type = %q, want pmp", got)
+	}
+}
+
+// TestUPnPFailureLogOmitsGatewayText checks that a UPnP failure is logged
+// with its error code and without the text the gateway sent, unless logging
+// is verbose.
+func TestUPnPFailureLogOmitsGatewayText(t *testing.T) {
+	for _, verbose := range []bool{false, true} {
+		t.Run(fmt.Sprintf("verbose %v", verbose), func(t *testing.T) {
+			g := newTestGateway(t, serviceAbsent, serviceAbsent, serviceRefuses, false)
+			var mu sync.Mutex
+			var lines []string
+			g.c.logf = func(format string, args ...any) {
+				mu.Lock()
+				defer mu.Unlock()
+				lines = append(lines, fmt.Sprintf(format, args...))
+			}
+			g.c.debug.VerboseLogs = verbose
+
+			ctx := context.Background()
+			if _, err := g.c.Probe(ctx); err != nil {
+				t.Fatalf("Probe: %v", err)
+			}
+			if _, _, err := g.c.createOrGetMapping(ctx); !errors.Is(err, ErrPortMappingRefused) {
+				t.Fatalf("createOrGetMapping returned %v, want a refusal", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			logged := strings.Join(lines, "\n")
+			if !strings.Contains(logged, "UPnP mapping failed") {
+				t.Fatalf("the failure was not logged:\n%s", logged)
+			}
+
+			// The fake gateway's fault carries this description.
+			const gatewayText = "OnlyPermanentLeasesSupported"
+			if got := strings.Contains(logged, gatewayText); got != verbose {
+				t.Errorf("gateway text logged = %v, want %v:\n%s", got, verbose, logged)
+			}
+			if !verbose && !strings.Contains(logged, "UPnP error code 718") {
+				t.Errorf("the error code was not logged:\n%s", logged)
+			}
+		})
 	}
 }
 

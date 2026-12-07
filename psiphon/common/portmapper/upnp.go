@@ -725,7 +725,7 @@ func (c *Client) tryUPnP(
 		// NOTE: this time might not technically be accurate if we created a
 		// permanent lease above, but we should still re-check the presence of
 		// the lease on a regular basis so we use it anyway.
-		d := time.Duration(pmpMapLifetimeSec) * time.Second
+		d := time.Duration(c.mappingLifetimeSec(pmpMapLifetimeSec)) * time.Second
 		upnp.goodUntil = now.Add(d)
 		upnp.renewAfter = now.Add(d / 2)
 		upnp.external = externalAddrPort
@@ -756,7 +756,19 @@ func (c *Client) tryUPnP(
 	// If we get here, we didn't get anything.
 	outcome = attemptNoAnswer
 	for _, err := range errs {
-		c.logf("UPnP mapping failed: %v", err)
+		// The text of an error can be the gateway's own, so unless logging
+		// is verbose only what this package determined is logged.
+		code, hasCode := getUPnPErrorCode(err)
+		switch {
+		case c.debug.VerboseLogs:
+			c.logf("UPnP mapping failed: %v", err)
+		case hasCode:
+			c.logf("UPnP mapping failed: UPnP error code %d", code)
+		case isUPnPRefusal(err):
+			c.logf("UPnP mapping failed: %v", err)
+		default:
+			c.logf("UPnP mapping failed: request failed")
+		}
 		if isUPnPRefusal(err) {
 			outcome = attemptRefused
 		}
@@ -844,7 +856,7 @@ func (c *Client) tryUPnPPortmapWithDevice(
 		prevPort,
 		internal.Port(),
 		internal.Addr().String(),
-		pmpMapLifetimeSec*time.Second,
+		time.Duration(c.mappingLifetimeSec(pmpMapLifetimeSec))*time.Second,
 	)
 	c.vlogf("addAnyPortMapping: %v, err=%q", newPort, err)
 

@@ -60,6 +60,16 @@ func (s ServiceState) String() string {
 	return "unknown"
 }
 
+// trialMappingLifetimeSec is the lifetime asked for the trial mapping of
+// Verify. It is short so that a trial mapping which could not be released, or
+// which the gateway granted only after the trial had given up, expires by
+// itself.
+//
+// The exception is a UPnP gateway that grants only permanent leases. Its
+// trial mapping is permanent until released, like any other mapping on that
+// gateway; refusing it would report the gateway as granting no mappings.
+const trialMappingLifetimeSec = 120
+
 // Verification is the result of Verify.
 type Verification struct {
 	PMP  ServiceState
@@ -83,7 +93,8 @@ func (v Verification) Granted() bool {
 // one. It probes the network if this Client has not done so, then creates a
 // trial mapping to a local port reserved for the purpose and releases it at
 // once. The trial mapping is never used for traffic and does not become the
-// Client's mapping.
+// Client's mapping. When no service answers the probe, or a second one,
+// there is nothing to ask, and no trial mapping is requested.
 //
 // What Verify learns is recorded in the Client and inherited by its clones:
 // later mapping requests ask the service that granted the trial mapping
@@ -94,7 +105,10 @@ func (v Verification) Granted() bool {
 // that the service granted this call's trial mapping.
 //
 // When ctx is done before the trial is, Verify returns the context's error,
-// and the trial mapping is still released once the gateway has answered.
+// and the trial runs to its end in the background so that its mapping can
+// still be released. A release is a request that the gateway is not asked
+// to confirm, so the trial mapping also has a short lifetime, after which
+// one that was not released expires; see trialMappingLifetimeSec.
 func (c *Client) Verify(ctx context.Context) (Verification, error) {
 	c.mu.Lock()
 	probed := c.probed
@@ -103,6 +117,28 @@ func (c *Client) Verify(ctx context.Context) (Verification, error) {
 	if !probed {
 		if _, err := c.Probe(ctx); err != nil {
 			return Verification{}, err
+		}
+	}
+
+	nothingSeen := func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.services == [3]ServiceState{}
+	}
+	if nothingSeen() {
+		// One lost or late reply looks the same as a network with no
+		// service, and what Verify reports is kept for as long as the
+		// client stays on this network, so ask once more.
+		if _, err := c.Probe(ctx); err != nil {
+			return Verification{}, err
+		}
+		if nothingSeen() {
+			// A probe that ctx cut short shows nothing about the network.
+			// Probe itself does not report that as an error.
+			if err := ctx.Err(); err != nil {
+				return Verification{}, err
+			}
+			return Verification{}, nil
 		}
 	}
 
@@ -126,6 +162,7 @@ func (c *Client) Verify(ctx context.Context) (Verification, error) {
 			trial.services[p] = ServiceSeen
 		}
 	}
+	trial.lifetimeSec = trialMappingLifetimeSec
 	trial.mu.Unlock()
 
 	// The trial is not cut short when ctx is done, and runs to its end in
