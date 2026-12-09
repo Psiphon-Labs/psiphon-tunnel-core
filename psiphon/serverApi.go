@@ -313,11 +313,17 @@ func (serverContext *ServerContext) doHandshakeRequest() error {
 
 	NoticeHomepages(handshakeResponse.Homepages)
 
-	serverContext.clientUpgradeVersion = handshakeResponse.UpgradeClientVersion
-	if handshakeResponse.UpgradeClientVersion != "" {
-		NoticeClientUpgradeAvailable(handshakeResponse.UpgradeClientVersion)
-	} else {
+	// The upgrade client version must be an integer. It is used in the
+	// upgrade download filename; see DownloadUpgrade.
+
+	if handshakeResponse.UpgradeClientVersion == "" {
 		NoticeClientIsLatestVersion("")
+	} else if _, err := strconv.Atoi(
+		handshakeResponse.UpgradeClientVersion); err != nil {
+		NoticeWarning("invalid handshake upgrade client version")
+	} else {
+		serverContext.clientUpgradeVersion = handshakeResponse.UpgradeClientVersion
+		NoticeClientUpgradeAvailable(handshakeResponse.UpgradeClientVersion)
 	}
 
 	diagnosticID := serverContext.tunnel.dialParams.ServerEntry.GetDiagnosticID()

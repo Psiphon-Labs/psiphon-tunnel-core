@@ -5114,7 +5114,8 @@ func (sshClient *sshClient) isPortForwardPermitted(
 	remoteIP net.IP,
 	port int) bool {
 
-	// Disallow connections to bogons and the server's configured public IP.
+	// Disallow connections to bogons, including IPv6 addresses that contain
+	// a bogon IPv4 address, and the server's configured public IP.
 	//
 	// As a security measure, this is a failsafe. The server should be run on a
 	// host with correctly configured firewall rules.
@@ -5123,7 +5124,7 @@ func (sshClient *sshClient) isPortForwardPermitted(
 	// that are impossible to reach.
 
 	if !sshClient.sshServer.support.Config.AllowBogons &&
-		(common.IsBogon(remoteIP) ||
+		(common.IsBogonDestination(remoteIP) ||
 			remoteIP.Equal(net.ParseIP(sshClient.sshServer.support.Config.ServerIPAddress))) {
 		return false
 	}

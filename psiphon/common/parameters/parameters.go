@@ -466,6 +466,7 @@ const (
 	InproxyClientShareBrokerClientTransportProbability = "InproxyClientShareBrokerClientTransportProbability"
 	InproxyProxyShareBrokerClientTransportProbability  = "InproxyProxyShareBrokerClientTransportProbability"
 	InproxyProxyPersonalReturnHomePeriod               = "InproxyProxyPersonalReturnHomePeriod"
+	InproxyProxyPersonalReturnHomeJitter               = "InproxyProxyPersonalReturnHomeJitter"
 	InproxyBrokerRoundTripStatusCodeFailureThreshold   = "InproxyBrokerRoundTripStatusCodeFailureThreshold"
 	InproxyLimitDTLSFingerprintsProbability            = "InproxyLimitDTLSFingerprintsProbability"
 	InproxyLimitDTLSFingerprints                       = "InproxyLimitDTLSFingerprints"
@@ -1159,6 +1160,7 @@ var defaultParameters = map[string]struct {
 	InproxyClientShareBrokerClientTransportProbability: {value: 0.0, minimum: 0.0},
 	InproxyProxyShareBrokerClientTransportProbability:  {value: 0.0, minimum: 0.0},
 	InproxyProxyPersonalReturnHomePeriod:               {value: 10 * time.Minute, minimum: time.Duration(0)},
+	InproxyProxyPersonalReturnHomeJitter:               {value: 0.5, minimum: 0.0},
 	InproxyBrokerRoundTripStatusCodeFailureThreshold:   {value: 2 * time.Second, minimum: time.Duration(0), flags: useNetworkLatencyMultiplier},
 	InproxyDTLSRandomizationProbability:                {value: 0.5, minimum: 0.0},
 	InproxyLimitDTLSFingerprintsProbability:            {value: 1.0, minimum: 0.0},

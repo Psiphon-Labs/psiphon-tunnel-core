@@ -504,6 +504,31 @@ func (s *InitiatorSessions) setSession(publicKey SessionPublicKey, session *sess
 	s.sessions[publicKey] = session
 }
 
+// setSessionReadyToShareOptimistically sets the established session as ready
+// to share, and as the session associated with the peer's public key, unless
+// a different session is already set and is ready to share. In that case,
+// the established session is not set as ready to share.
+//
+// The session is set as ready to share and associated with the peer's public
+// key with s.mutex held, so that another round trip cannot share, reset, and
+// remove the session in between. The lock order is s.mutex and then the
+// session's mutex, as in getSession.
+func (s *InitiatorSessions) setSessionReadyToShareOptimistically(
+	publicKey SessionPublicKey, session *session) {
+
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	currentSession, ok := s.sessions[publicKey]
+	if ok && currentSession != session && currentSession.isReadyToShare(nil) {
+		return
+	}
+
+	session.setReadyToShareOptimistically()
+
+	s.sessions[publicKey] = session
+}
+
 // removeIfSession removes the session associated with the peer's public key,
 // if it's the specified session.
 func (s *InitiatorSessions) removeIfSession(publicKey SessionPublicKey, session *session) {
@@ -530,11 +555,36 @@ type InitiatorRoundTrip struct {
 	roundTripID                    ID
 	requestPayload                 []byte
 
-	mutex          sync.Mutex
-	sharingSession bool
-	session        *session
-	lastSentPacket bytes.Buffer
-	response       []byte
+	mutex                      sync.Mutex
+	shareSessionOptimistically bool
+	sharingSession             bool
+	didResetSession            bool
+	didShareOptimistically     bool
+	session                    *session
+	lastSentPacket             bytes.Buffer
+	response                   []byte
+}
+
+// SetShareSessionOptimistically configures the round trip to set a session
+// that it establishes as ready to share when the initiator's side of the
+// handshake completes, before the responder is known to have received the
+// last handshake message. This is for one-way requests, where the responder
+// sends no response, and for round trips that do not use
+// waitToShareSession. See the comment in Next. Call
+// SetShareSessionOptimistically before the first call to Next.
+func (r *InitiatorRoundTrip) SetShareSessionOptimistically() {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.shareSessionOptimistically = true
+}
+
+// DidResetSession indicates whether, in the most recent call to Next, the
+// responder reset the session. After a reset, the round trip continues with
+// another session.
+func (r *InitiatorRoundTrip) DidResetSession() bool {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	return r.didResetSession
 }
 
 // Next advances a round trip, as well as any session handshake that may be
@@ -593,6 +643,7 @@ func (r *InitiatorRoundTrip) Next(
 			if err != nil {
 				return nil, errors.Trace(err)
 			}
+			session.responderRootObfuscationSecret = r.responderRootObfuscationSecret
 			return session, nil
 		}
 
@@ -600,6 +651,31 @@ func (r *InitiatorRoundTrip) Next(
 			r.responderPublicKey, newSession)
 		if err != nil {
 			return nil, false, errors.Trace(err)
+		}
+
+		// A session is associated with the responder's public key only. If
+		// this round trip has a different responder root obfuscation secret
+		// than the existing session, the responder cannot read packets sent
+		// with that session, so remove it and get or create another.
+		//
+		// Limitation: the session returned by the second getSession call
+		// is not checked. When round trips with different responder root
+		// obfuscation secrets run concurrently, each removes the other's
+		// session, and one may get a session created by the other in
+		// between the two calls. The responder cannot read packets sent
+		// with that session, and the round trip fails. This is expected
+		// only while server entries with the same session public key and
+		// different root obfuscation secrets are in use.
+
+		if !isNew &&
+			session.responderRootObfuscationSecret != r.responderRootObfuscationSecret {
+
+			r.initiatorSessions.removeIfSession(r.responderPublicKey, session)
+			session, isNew, isReady, err = r.initiatorSessions.getSession(
+				r.responderPublicKey, newSession)
+			if err != nil {
+				return nil, false, errors.Trace(err)
+			}
 		}
 
 		if isNew {
@@ -612,7 +688,15 @@ func (r *InitiatorRoundTrip) Next(
 
 		} else {
 
-			if isReady {
+			// With SetShareSessionOptimistically, a round trip that has
+			// received a reset session token does not share a ready
+			// session. This round trip's next packet is sent to the
+			// responder immediately, and could arrive before the last
+			// handshake message of a session that was just set as ready
+			// to share, in which case the responder resets both round
+			// trips. Instead, create a new, unshared session.
+
+			if isReady && !(r.shareSessionOptimistically && r.didResetSession) {
 
 				// When isReady is true, this shared session is fully
 				// established and ready for immediate use.
@@ -622,7 +706,8 @@ func (r *InitiatorRoundTrip) Next(
 
 			} else {
 
-				// The existing session is not yet ready for use.
+				// The existing session is not yet ready for use, or is not
+				// shared after a reset.
 
 				if r.waitToShareSession {
 
@@ -713,6 +798,8 @@ func (r *InitiatorRoundTrip) Next(
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 
+	r.didResetSession = false
+
 	// Store the output send packet, which is used to verify that any
 	// subsequent ResetSessionToken isn't replayed.
 	defer func() {
@@ -780,6 +867,7 @@ func (r *InitiatorRoundTrip) Next(
 			// established session for the same responder.
 			r.initiatorSessions.removeIfSession(r.responderPublicKey, r.session)
 			r.session = nil
+			r.didResetSession = true
 
 			sendPacket, isRequestPacket, err := beginOrShareSession()
 			if err != nil {
@@ -825,14 +913,100 @@ func (r *InitiatorRoundTrip) Next(
 
 	if isEstablished {
 
-		// Retain the most recently established session as the cached session
-		// for reuse. This should be a no-op in the isNew case and only have
-		// an effect for !inNew and !waitToShareSession. Modifying the
-		// initiatorSessions map entry should not impact any concurrent
-		// handshakes, as each InitiatorRoundTrip maintains its own reference
-		// to its session.
+		if r.shareSessionOptimistically {
 
-		r.initiatorSessions.setSession(r.responderPublicKey, r.session)
+			// This round trip's request is one-way: the responder sends no
+			// response, so no post-handshake packet is received from the
+			// responder, and the session would never become ready to
+			// share. Every round trip would then perform a full handshake.
+			//
+			// Instead, set the session as ready to share now, when the
+			// initiator's side of the handshake is complete. This is a
+			// guess that the last handshake message will be delivered to
+			// the responder. Only a packet from the responder can confirm
+			// delivery, and a one-way request receives none.
+			//
+			// This is a compromise. Sending a one-way request with the
+			// last handshake message is a design flaw, as the initiator
+			// cannot learn that the responder established the session.
+			// Sharing the session optimistically is a workaround that is
+			// simple to deploy, since only the initiator changes. Removing
+			// the guess requires a change to the session protocol, such as
+			// the responder acknowledging the last handshake message.
+			//
+			// When the guess is wrong, the responder's session is not
+			// established. For a session that is not established, a
+			// responder returns a reset session token for a packet with a
+			// nonzero nonce; but it handles a packet with nonce 0 as a
+			// handshake message, which fails. So the first packet sent on
+			// this session uses nonce 1. The next round trip to share the
+			// session then receives a reset session token, establishes a
+			// new session, and succeeds, after relaying additional
+			// packets.
+			//
+			// The last handshake message may not be delivered due to a
+			// transport failure, or because the packets are relayed by a
+			// party that is not trusted and does not deliver it, including
+			// repeatedly; or it may be delivered after a packet from another
+			// round trip that shares the session. In each case, the outcome
+			// is the same: round trips that share the session relay
+			// additional packets. This is accepted as part of the
+			// compromise.
+			//
+			// Packets for the same session may arrive at the responder
+			// concurrently when the responder has no session with that ID.
+			// ResponderSessions.getSession uses one new session for these
+			// packets, and each round trip receives a reset session token.
+			// An older responder instead returns a "session already exists"
+			// error, with no reset session token, for all but one of the
+			// packets, and those round trips fail.
+			//
+			// TODO: if the additional relayed packets or failures are
+			// significant in practice, set the session as ready to share
+			// only after a short interval, which allows time for the last
+			// handshake message to be delivered. This requires only an
+			// initiator change.
+			//
+			// The cached session is replaced only when it is not ready to
+			// share, or when a round trip has a different responder root
+			// obfuscation secret; see beginOrShareSession. Otherwise a
+			// round trip that completes its handshake later, and whose
+			// last handshake message may not be delivered, would replace
+			// a session that is in use.
+			//
+			// A round trip sets a session as ready to share only once.
+			// When that session is reset, the session that replaces it
+			// is not set as ready to share. Otherwise another round
+			// trip's packet could again arrive before this round trip's
+			// last handshake message, and each reset adds relayed
+			// packets, up to the limit at which the relay fails.
+			//
+			// Limitation: packets sent by round trips that share a session
+			// may arrive at the responder in any order. The responder
+			// rejects a packet with a nonce that is behind the highest nonce
+			// it has received by more than its replay window size, 8128, and
+			// that round trip fails. This requires more than 8128 later round
+			// trips to send packets, and one of the latest of those packets
+			// to arrive, while one round trip's packet is in transit, which
+			// is not expected.
+
+			if !r.didShareOptimistically {
+				r.didShareOptimistically = true
+				r.initiatorSessions.setSessionReadyToShareOptimistically(
+					r.responderPublicKey, r.session)
+			}
+
+		} else {
+
+			// Retain the most recently established session as the cached
+			// session for reuse. This should be a no-op in the isNew case
+			// and only have an effect for !inNew and !waitToShareSession.
+			// Modifying the initiatorSessions map entry should not impact
+			// any concurrent handshakes, as each InitiatorRoundTrip
+			// maintains its own reference to its session.
+
+			r.initiatorSessions.setSession(r.responderPublicKey, r.session)
+		}
 	}
 
 	return sendPacket, isEstablished, nil
@@ -1499,7 +1673,7 @@ func (s *ResponderSessions) getSession(sessionID ID) (*session, error) {
 	//
 	// Check all the caches again, since Add checks only the pending cache.
 	s.mutex.Lock()
-	_, exists := s.lookupSession(strSessionID)
+	existingSession, exists := s.lookupSession(strSessionID)
 	added := false
 	if !exists {
 		session.cache = s.pendingSessions
@@ -1507,6 +1681,14 @@ func (s *ResponderSessions) getSession(sessionID ID) (*session, error) {
 			strSessionID, session, pendingSessionsTTL)
 	}
 	s.mutex.Unlock()
+
+	if exists {
+
+		// A concurrent HandlePacket call added a session with this session
+		// ID after the first check. Use that session, as when it is found
+		// in the first check.
+		return existingSession, nil
+	}
 
 	if !added {
 		return nil, errors.TraceNew("session already exists")
@@ -1747,6 +1929,11 @@ type session struct {
 	replayHistory               *obfuscationReplayHistory
 	expectedInitiatorPublicKeys *sessionPublicKeyLookup
 
+	// For an initiator, the responder root obfuscation secret that the
+	// session's obfuscation secrets were derived from. It is set before the
+	// session is shared and is not changed.
+	responderRootObfuscationSecret ObfuscationSecret
+
 	// cache is the ResponderSessions cache that the session is assigned
 	// to, or nil for initiator sessions. It is guarded by
 	// ResponderSessions.mutex.
@@ -1899,6 +2086,10 @@ func (s *session) isEstablished() bool {
 // isReadyToShare becomes true once the round trip performing the handshake
 // receives its round trip response, which demonstrates that the responder
 // received the final message.
+//
+// With InitiatorRoundTrip.SetShareSessionOptimistically, isReadyToShare
+// instead becomes true when the initiator's side of the handshake completes,
+// without that demonstration. See the comment in InitiatorRoundTrip.Next.
 //
 // When a signal channel is specified, it is registered and signaled once the
 // session becomes ready to share _or_ the session fails to become ready due
@@ -2300,6 +2491,25 @@ func (s *session) readyToShare() {
 		close(signal)
 	}
 	s.signalAwaitingReady = nil
+}
+
+// setReadyToShareOptimistically sets an established initiator session as
+// ready to share, and sets the nonce of the first packet sent on the session
+// to 1. See the comment in InitiatorRoundTrip.Next.
+func (s *session) setReadyToShareOptimistically() {
+
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	if !s.isInitiator || s.handshake != nil || s.send == nil {
+		return
+	}
+
+	if s.send.Nonce() == 0 {
+		s.send.SetNonce(1)
+	}
+
+	s.readyToShare()
 }
 
 // Marshal and obfuscate a SessionPacket.

@@ -85,7 +85,7 @@ func discoverNATMapping(
 	// IP before sending a packet to it. This prevents the STUN server
 	// (or injected response) from redirecting the flow to an internal network.
 
-	if common.IsBogon(otherAddress.IP) {
+	if common.IsBogonDestination(otherAddress.IP) {
 		return NATMappingUnknown, errors.TraceNew("OTHER-ADDRESS is bogon")
 	}
 

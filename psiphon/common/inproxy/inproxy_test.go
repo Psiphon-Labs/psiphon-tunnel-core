@@ -1128,6 +1128,45 @@ func runTestInproxy(doMustUpgrade bool) error {
 			return errors.TraceNew("unexpected pending broker server requests")
 		}
 
+		// Check that the broker shares its session with the server, which
+		// was established through the client relays above: a new server
+		// report is sent on the session with no handshake, and the server
+		// accepts the report.
+
+		reportConnectionID, err := MakeID()
+		if err != nil {
+			return errors.Trace(err)
+		}
+
+		reportPacket, isSessionReused, err := broker.initiateRelayedServerReport(
+			&serverParams{
+				sessionPublicKey:             serverPublicKey,
+				sessionRootObfuscationSecret: serverRootObfuscationSecret,
+			},
+			reportConnectionID,
+			&BrokerServerReport{ConnectionID: reportConnectionID})
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if !isSessionReused {
+			return errors.TraceNew("unexpected unshared broker/server session")
+		}
+
+		reportHandled := false
+		responsePacket, err := serverSessions.HandlePacket(
+			logger,
+			reportPacket,
+			reportConnectionID,
+			func(string, ID, bool, common.LogFields) {
+				reportHandled = true
+			})
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if responsePacket != nil || !reportHandled {
+			return errors.TraceNew("unexpected broker/server report outcome")
+		}
+
 		if hasPendingProxyTacticsCallbacks() {
 			return errors.TraceNew("unexpected pending proxy tactics callback")
 		}

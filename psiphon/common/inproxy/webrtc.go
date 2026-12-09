@@ -36,6 +36,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/Psiphon-Labs/covert-dtls/pkg/fingerprints"
 	"github.com/Psiphon-Labs/covert-dtls/pkg/mimicry"
@@ -2876,8 +2877,9 @@ func (conn *reliableConn) SetWriteDeadline(t time.Time) error {
 	return conn.quicStream.SetWriteDeadline(t)
 }
 
-// prepareSDPAddresses adjusts the SDP, pruning local network addresses and
-// adding any port mapping as a host candidate.
+// prepareSDPAddresses adjusts the SDP, pruning local network addresses,
+// replacing the related addresses of candidates, and adding any port mapping
+// as a host candidate.
 func prepareSDPAddresses(
 	encodedSDP []byte,
 	errorOnNoCandidates bool,
@@ -2901,7 +2903,8 @@ func prepareSDPAddresses(
 // filterSDPAddresses checks that the SDP does not contain an empty list of
 // candidates, bogon candidates, or candidates outside of the country and ASN
 // for the specified expectedGeoIPData. Invalid candidates are stripped and a
-// filtered SDP is returned. When errorOnNoCandidates is true and no candidates
+// filtered SDP is returned, with the related addresses of the remaining
+// candidates replaced. When errorOnNoCandidates is true and no candidates
 // remain, metrics are returned with an error and a nil SDP.
 func filterSDPAddresses(
 	encodedSDP []byte,
@@ -2923,6 +2926,61 @@ func filterSDPAddresses(
 		allowPrivateIPAddressCandidates,
 		filterPrivateIPAddressCandidates)
 	return filteredSDP, metrics, errors.Trace(err)
+}
+
+// isSingleSpaced indicates whether the only whitespace in value is single
+// spaces between fields.
+func isSingleSpaced(value string) bool {
+	previousIsSpace := true
+	for _, r := range value {
+		if r == ' ' {
+			if previousIsSpace {
+				return false
+			}
+			previousIsSpace = true
+			continue
+		}
+		if unicode.IsSpace(r) {
+			return false
+		}
+		previousIsSpace = false
+	}
+	return !previousIsSpace
+}
+
+// replaceICECandidateRelatedAddress replaces any related address and port in
+// an ICE candidate attribute value with the placeholder specified in RFC
+// 8839 section 5.1. A value with no related address is returned unchanged.
+func replaceICECandidateRelatedAddress(
+	value string, isIPv6 bool) (string, error) {
+
+	// Most candidates have no related address.
+
+	if !strings.Contains(value, " raddr ") {
+		return value, nil
+	}
+
+	// The fields are: foundation, component, transport, priority, address,
+	// port, "typ", type; then, optionally, "raddr", related address,
+	// "rport", related port; followed by any extensions.
+
+	fields := strings.Split(value, " ")
+
+	if len(fields) < 8 || fields[6] != "typ" {
+		return "", errors.TraceNew("unexpected ICE candidate fields")
+	}
+
+	if len(fields) < 12 || fields[8] != "raddr" || fields[10] != "rport" {
+		return "", errors.TraceNew("unexpected ICE candidate related address")
+	}
+
+	fields[9] = "0.0.0.0"
+	if isIPv6 {
+		fields[9] = "::"
+	}
+	fields[11] = "9"
+
+	return strings.Join(fields, " "), nil
 }
 
 // webRTCSDPMetrics are network capability metrics values for an SDP.
@@ -3084,6 +3142,16 @@ func processSDPAddresses(
 
 			if attribute.IsICECandidate() {
 
+				// ICE candidate fields are separated by single spaces. Fail
+				// the SDP when a candidate has any other whitespace, which
+				// parsers may split differently, so that the candidate
+				// checked here is the candidate that the peer parses.
+
+				if !isSingleSpaced(attribute.Value) {
+					return nil, nil, errors.TraceNew(
+						"unexpected ICE candidate whitespace")
+				}
+
 				candidate, err := ice.UnmarshalCandidate(attribute.Value)
 				if err != nil {
 					return nil, nil, errors.Trace(err)
@@ -3124,7 +3192,7 @@ func processSDPAddresses(
 
 				if !GetAllowBogonWebRTCConnections() &&
 					!(candidateIsPrivateIP && allowPrivateIPAddressCandidates) &&
-					common.IsBogon(candidateIP) {
+					common.IsBogonDestination(candidateIP) {
 
 					version := "IPv4"
 					if candidateIsIPv6 {
@@ -3220,6 +3288,22 @@ func processSDPAddresses(
 							continue
 						}
 					}
+				}
+
+				// A server reflexive candidate has a related address, which
+				// is the local address that the candidate was gathered
+				// from. The related address is not dialed. Replace it with
+				// the placeholder that RFC 8839 section 5.1 specifies, so
+				// that the local address is not sent to the peer.
+				//
+				// This is done for all candidates, including in personal
+				// pairing mode, where the local address may also be sent as
+				// a host candidate.
+
+				attribute.Value, err = replaceICECandidateRelatedAddress(
+					attribute.Value, candidateIsIPv6)
+				if err != nil {
+					return nil, nil, errors.Trace(err)
 				}
 
 				if candidateIsIPv4 {

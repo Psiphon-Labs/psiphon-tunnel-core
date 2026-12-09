@@ -506,9 +506,11 @@ func (conn *ObfuscatedSSHConn) readAndTransform(buffer []byte) (int, error) {
 //
 // There are two mode-specific states:
 //
-// State OBFUSCATION_WRITE_STATE_CLIENT_SEND_SEED_MESSAGE: the initial
+// State OBFUSCATION_WRITE_STATE_CLIENT_SEND_PREAMBLE: the initial
 // state, when the client has not sent any data. In this state, the seed message
-// is injected into the client output stream.
+// is injected into the client output stream. The seed message is sent in the
+// same write as the client identification line, so that the identification
+// line is not sent in a write of its own.
 //
 // State OBFUSCATION_WRITE_STATE_SERVER_SEND_PREFIX_AND_IDENTIFICATION_LINE_PADDING: the
 // initial state, when the server has not sent any data. In this state, the
@@ -516,7 +518,8 @@ func (conn *ObfuscatedSSHConn) readAndTransform(buffer []byte) (int, error) {
 // This padding is a partial defense against traffic analysis against the
 // otherwise-fixed size server version line. This makes use of the
 // "other lines of data" allowance, before the version line, which clients
-// will ignore (http://tools.ietf.org/html/rfc4253#section-4.2).
+// will ignore (http://tools.ietf.org/html/rfc4253#section-4.2). The padding
+// is sent in the same write as the server identification line.
 //
 // State OBFUSCATION_WRITE_STATE_IDENTIFICATION_LINE: before
 // packets are sent, the SSH peer sends an identification line terminated by CRLF:
@@ -542,6 +545,12 @@ func (conn *ObfuscatedSSHConn) readAndTransform(buffer []byte) (int, error) {
 // (The transformer can do this since only the payload and not the padding of
 // these packets is authenticated in the "exchange hash").
 func (conn *ObfuscatedSSHConn) transformAndWrite(buffer []byte) error {
+
+	// pendingData is the injected data which is to be sent in the same write
+	// as the identification line: the preamble, less any prefix (client); or
+	// the remainder of the preamble and the identification line padding
+	// (server). pendingData is always written before this call returns.
+	var pendingData []byte
 
 	// The preamble (client) and requested prefix with
 	// identification line padding (server) are injected before any standard SSH traffic.
@@ -578,10 +587,7 @@ func (conn *ObfuscatedSSHConn) transformAndWrite(buffer []byte) error {
 			}
 		}
 
-		_, err := conn.Conn.Write(preamble[prefixLen:])
-		if err != nil {
-			return errors.Trace(err)
-		}
+		pendingData = preamble[prefixLen:]
 
 		conn.writeState = OBFUSCATION_WRITE_STATE_IDENTIFICATION_LINE
 
@@ -630,10 +636,7 @@ func (conn *ObfuscatedSSHConn) transformAndWrite(buffer []byte) error {
 			return errors.Trace(err)
 		}
 
-		_, err = conn.Conn.Write(buffer.Bytes())
-		if err != nil {
-			return errors.Trace(err)
-		}
+		pendingData = buffer.Bytes()
 
 		conn.writeState = OBFUSCATION_WRITE_STATE_IDENTIFICATION_LINE
 	}
@@ -671,9 +674,15 @@ func (conn *ObfuscatedSSHConn) transformAndWrite(buffer []byte) error {
 		return errors.TraceNew("invalid write state")
 	}
 
-	if conn.transformBuffer.Len() > 0 {
+	if conn.transformBuffer.Len() > 0 || len(pendingData) > 0 {
 		sendData := conn.transformBuffer.Next(conn.transformBuffer.Len())
 		conn.writeObfuscate(sendData)
+		if len(pendingData) > 0 {
+			// pendingData is already in its wire form. When the identification
+			// line is not yet complete, sendData is empty and pendingData is
+			// sent on its own, rather than held for a later call.
+			sendData = append(pendingData, sendData...)
+		}
 		_, err := conn.Conn.Write(sendData)
 		if err != nil {
 			return errors.Trace(err)

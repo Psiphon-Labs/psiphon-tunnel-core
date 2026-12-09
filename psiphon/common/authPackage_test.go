@@ -27,6 +27,7 @@ import (
 	"io/ioutil"
 	"math/rand"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
@@ -86,7 +87,7 @@ func TestAuthenticatedPackage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("makeTempFile failed: %s", err)
 	}
-	defer os.Remove(tempFileName)
+	defer os.Remove(tamperedTempFileName)
 
 	t.Run("read package: success", func(t *testing.T) {
 		content, err := ReadAuthenticatedDataPackage(
@@ -185,6 +186,93 @@ func TestAuthenticatedPackage(t *testing.T) {
 			file, signingPublicKey)
 		if err == nil {
 			t.Fatalf("NewAuthenticatedDataPackageReader unexpectedly succeeded")
+		}
+	})
+
+	t.Run("streaming read package: maximum decompressed size", func(t *testing.T) {
+
+		// The package is authentic, so the size limit is the only reason
+		// for a read to fail.
+
+		largeContent := strings.Repeat("a", 65536)
+
+		largePackagePayload, err := WriteAuthenticatedDataPackage(
+			largeContent, signingPublicKey, signingPrivateKey)
+		if err != nil {
+			t.Fatalf("WriteAuthenticatedDataPackage failed: %s", err)
+		}
+
+		_, err = newAuthenticatedDataPackageReader(
+			bytes.NewReader(largePackagePayload), signingPublicKey, 1024)
+		if err == nil {
+			t.Fatalf("newAuthenticatedDataPackageReader unexpectedly succeeded")
+		}
+
+		reader, err := NewAuthenticatedDataPackageReader(
+			bytes.NewReader(largePackagePayload), signingPublicKey)
+		if err != nil {
+			t.Fatalf("NewAuthenticatedDataPackageReader failed: %s", err)
+		}
+		content, err := ioutil.ReadAll(reader)
+		if err != nil {
+			t.Fatalf("ReadAll failed: %s", err)
+		}
+		if string(content) != largeContent {
+			t.Fatalf("unexpected package content")
+		}
+	})
+
+	t.Run("streaming read package: maximum value size", func(t *testing.T) {
+
+		// base64 decoding ignores newlines, so the padded signature is
+		// still valid, and the size limit is the only reason for a read to
+		// fail.
+
+		padding := strings.Repeat("\n", maxAuthenticatedDataPackageInMemoryItemSize)
+
+		signatureJSON := []byte(`"signature":"`)
+		if !bytes.Contains(packageJSON, signatureJSON) {
+			t.Fatalf("unexpected package JSON")
+		}
+		paddedJSON := bytes.Replace(
+			packageJSON,
+			signatureJSON,
+			append(signatureJSON, []byte(padding)...),
+			1)
+
+		paddedPackagePayload, err := Compress(CompressionZlib, paddedJSON)
+		if err != nil {
+			t.Fatalf("Compress failed: %s", err)
+		}
+
+		_, err = NewAuthenticatedDataPackageReader(
+			bytes.NewReader(paddedPackagePayload), signingPublicKey)
+		if err == nil {
+			t.Fatalf("NewAuthenticatedDataPackageReader unexpectedly succeeded")
+		}
+	})
+
+	t.Run("streaming read package: maximum key size", func(t *testing.T) {
+
+		// A package with an unexpected key fails in any case. Check that the
+		// key size limit is the reason, so that the key is not held in
+		// memory or included in the error.
+
+		longKey := strings.Repeat("a", maxAuthenticatedDataPackageInMemoryItemSize+1)
+
+		longKeyPackagePayload, err := Compress(
+			CompressionZlib, []byte(`{"`+longKey+`":""}`))
+		if err != nil {
+			t.Fatalf("Compress failed: %s", err)
+		}
+
+		_, err = NewAuthenticatedDataPackageReader(
+			bytes.NewReader(longKeyPackagePayload), signingPublicKey)
+		if err == nil {
+			t.Fatalf("NewAuthenticatedDataPackageReader unexpectedly succeeded")
+		}
+		if !strings.Contains(err.Error(), "key too long") {
+			t.Fatalf("unexpected error length: %d", len(err.Error()))
 		}
 	})
 }

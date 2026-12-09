@@ -44,6 +44,10 @@ const (
 	matcherMaxProbe                 = 100
 	matcherYieldCount               = 32
 
+	// matcherLoadLimitQueueFloor is the queue length below which
+	// applyLoadLimit always allows a request type. See applyLoadLimit.
+	matcherLoadLimitQueueFloor = 10000
+
 	matcherMaxRateLimitQuantity = 10000
 	matcherMaxRateLimitInterval = 1 * time.Minute
 	matcherMaxLimitEntryCount   = 10000
@@ -111,7 +115,12 @@ type Matcher struct {
 	offerRateLimitInterval   time.Duration
 	offerMinimumDeadline     time.Duration
 
-	offerQueueLen atomic.Int64
+	// commonOfferCount and personalOfferCount are the numbers of common
+	// and personal compartment offers in offerQueue. These are changed only
+	// with offerQueueMutex locked, and may be read without the lock as a
+	// snapshot, as in applyLoadLimit.
+	commonOfferCount   atomic.Int64
+	personalOfferCount atomic.Int64
 
 	matchSignal chan struct{}
 
@@ -239,7 +248,9 @@ type MatchAnswer struct {
 }
 
 // MatcherMetrics aggregates work metrics across complete matching passes.
-// OffersVisited includes retries after stale announcements.
+// OffersVisited includes retries after stale announcements. Both
+// OffersVisited and OffersWithoutEligibleQueue include offers that are
+// skipped as there are no announcements of their compartment type.
 type MatcherMetrics struct {
 	PassCount                  int64
 	NoMatchPassCount           int64
@@ -345,6 +356,14 @@ type offerEntry struct {
 	// dequeue the entry.
 	queueReference *list.Element
 	dequeued       atomic.Bool
+}
+
+// isPersonal indicates whether the offer specifies personal compartment IDs,
+// which selects Matcher.personalOfferCount or Matcher.commonOfferCount for
+// counting the entry. The result must not change while the entry is
+// enqueued; see Matcher.Offer.
+func (offerEntry *offerEntry) isPersonal() bool {
+	return len(offerEntry.offer.Properties.PersonalCompartmentIDs) > 0
 }
 
 func (offerEntry *offerEntry) getMatchMetrics() *MatchMetrics {
@@ -590,7 +609,7 @@ var errOfferDropped = std_errors.New("offer dropped")
 
 // Offer enqueues the client offer and blocks until it is matched with a
 // returned announcement or ctx is done. The caller must not mutate the offer
-// or its properties after calling Announce.
+// or its properties after calling Offer.
 //
 // The answer is returned to the client by the broker, and the WebRTC
 // connection is dialed. The original announcement is also returned, so its
@@ -818,8 +837,14 @@ func (m *Matcher) GetMetrics() MatcherMetrics {
 func (m *Matcher) matchAllOffers() {
 
 	// TODO: Reduce matcher CPU and queue-lock hold time spent rescanning offers
-	// whose compartments have no announcement supply. Index offers by eligible
-	// compartments and only process offers with available supply.
+	// whose compartments have no announcement supply. Offers are skipped
+	// only when there are no announcements at all of their compartment
+	// type, common or personal, and skipped offers are still stepped over
+	// in each pass. Index offers by eligible compartments and only process
+	// offers with available supply. Separate common and personal offer
+	// queues would avoid stepping over skipped offers, but offers of one
+	// type would then be matched ahead of the other, regardless of age,
+	// unless the two queues are matched concurrently under separate locks.
 
 	// Include lock acquisition time in MatchDuration metric.
 	startTime := time.Now()
@@ -842,21 +867,42 @@ func (m *Matcher) matchAllOffers() {
 	// Take each offer in turn, and select an announcement match. There is an
 	// implicit preference for older client offers, sooner to timeout, at the
 	// front of the queue.
+	//
+	// An offer matches only announcements of its own compartment type,
+	// common or personal. The counts of offers of each type that remain to
+	// be visited in this pass are used to stop once none of the remaining
+	// offers has any announcement of its type, and an offer with no
+	// announcement of its type is skipped. Offers that are skipped or not
+	// visited, including those past their deadline, are removed when their
+	// Offer call exits.
+
+	remainingCommonOffers := int(m.commonOfferCount.Load())
+	remainingPersonalOffers := int(m.personalOfferCount.Load())
 
 	nextOffer := m.offerQueue.Front()
 	offerIndex := -1
 
-	for nextOffer != nil && m.announcementQueue.getLen() > 0 {
-
-		offerIndex += 1
-		passMetrics.OffersVisited++
+	for nextOffer != nil {
 
 		// Periodicially yield the announcement queue lock to allow proxy
-		// announces a chance to enqueue.
-		if offerIndex > 0 && offerIndex%matcherYieldCount == 0 {
+		// announces a chance to enqueue. The yield is before the
+		// announcement counts are read, as the counts may change while
+		// the lock is released.
+		if offerIndex >= 0 && (offerIndex+1)%matcherYieldCount == 0 {
 			m.announcementQueueMutex.Unlock()
 			m.announcementQueueMutex.Lock()
 		}
+
+		hasCommonAnnouncements := m.announcementQueue.getCommonLen() > 0
+		hasPersonalAnnouncements := m.announcementQueue.getPersonalLen() > 0
+
+		if !(remainingCommonOffers > 0 && hasCommonAnnouncements) &&
+			!(remainingPersonalOffers > 0 && hasPersonalAnnouncements) {
+			break
+		}
+
+		offerIndex += 1
+		passMetrics.OffersVisited++
 
 		// nextOffer.Next must be invoked before any removeOfferEntry since
 		// container/list.remove clears list.Element.next.
@@ -864,6 +910,25 @@ func (m *Matcher) matchAllOffers() {
 		nextOffer = nextOffer.Next()
 
 		offerEntry := offer.Value.(*offerEntry)
+
+		// Note: a skipped offer is not dropped, as below, when its
+		// remaining deadline falls under m.offerMinimumDeadline. With no
+		// announcement to match, it remains enqueued until its Offer call
+		// exits at its full deadline.
+
+		if offerEntry.isPersonal() {
+			remainingPersonalOffers--
+			if !hasPersonalAnnouncements {
+				passMetrics.OffersWithoutEligibleQueue++
+				continue
+			}
+		} else {
+			remainingCommonOffers--
+			if !hasCommonAnnouncements {
+				passMetrics.OffersWithoutEligibleQueue++
+				continue
+			}
+		}
 
 		// Skip and remove this offer if its deadline has already passed or
 		// the context is canceled. There is no signal to the awaiting Offer
@@ -901,6 +966,11 @@ func (m *Matcher) matchAllOffers() {
 			m.removeAnnouncementEntry(false, announcementEntry)
 			nextOffer = offer
 			offerIndex--
+			if offerEntry.isPersonal() {
+				remainingPersonalOffers++
+			} else {
+				remainingCommonOffers++
+			}
 			continue
 		}
 
@@ -1225,7 +1295,8 @@ func (m *Matcher) applyLoadLimit(isAnnouncement bool) error {
 	// heuristic check, and avoid queue lock contention.
 
 	announcementLen := m.announcementQueue.getLen()
-	offerLen := int(m.offerQueueLen.Load())
+	offerLen := int(
+		m.commonOfferCount.Load() + m.personalOfferCount.Load())
 
 	// When the load limit had been reached, and assuming the broker process
 	// is running only an in-proxy broker, it's likely, in practise, that
@@ -1244,9 +1315,17 @@ func (m *Matcher) applyLoadLimit(isAnnouncement bool) error {
 	// and CPU in the load limiting state, similar to how the tunnel server
 	// continues to operate existing tunnels in the same state.
 	//
-	// The heuristic below of allowing when less than half the size of the
-	// larger queue puts a cap on the amount the shorter queue can continue
-	// to grow in the load limiting state, in the worst case.
+	// A request type is also allowed whenever its own queue is shorter than
+	// matcherLoadLimitQueueFloor. Otherwise, neither type would be allowed
+	// when the two queues are similar in length, including when both are
+	// empty, and no matches would be made until the load limiting state
+	// exits. With this floor, a queue that is being rejected shortens, due
+	// to matches and timeouts, until its request type is allowed again.
+	//
+	// The heuristic below puts a cap on the amount the shorter queue can
+	// continue to grow in the load limiting state, in the worst case: up to
+	// half the size of the larger queue, or up to
+	// matcherLoadLimitQueueFloor if that is greater.
 	//
 	// Limitation: in some scenarios that are expected to be rare, it can
 	// happen that allowed requests don't result in a match and memory
@@ -1254,24 +1333,47 @@ func (m *Matcher) applyLoadLimit(isAnnouncement bool) error {
 
 	var allow bool
 	if isAnnouncement {
-		allow = announcementLen < offerLen/2
+		allow = announcementLen < matcherLoadLimitQueueFloor ||
+			announcementLen < offerLen/2
 	} else {
-		allow = offerLen < announcementLen/2
+		allow = offerLen < matcherLoadLimitQueueFloor ||
+			offerLen < announcementLen/2
 	}
 	if allow {
 		return nil
 	}
 
-	// Do not return a MatcherLimitError, as is done in applyIPLimits. A
-	// MatcherLimitError results in a Response.Limited error response, which
-	// causes a proxy to back off and a client to abort its dial; but in
-	// neither case is the broker client reset. The error returned here will
-	// result in a fast 404 response to the proxy or client, which will
-	// instead trigger a broker client reset, and a chance of moving to a
-	// different broker that is not overloaded.
+	// Do not return a MatcherLimitError, as is done in applyIPLimits.
 	//
-	// Limitation: the 404 response won't be distinguishable, in client or
-	// proxy diagnostics, from other error conditions.
+	// For an announce, a MatcherLimitError results in a Response.Limited
+	// error response, which causes the proxy to back off without resetting
+	// its broker client. The error returned here will instead result in a
+	// fast 404 response to the proxy, which will trigger a broker client
+	// reset, and a chance of moving to a different broker that is not
+	// overloaded.
+	//
+	// For an offer, the error returned here also results in a
+	// Response.Limited error response, which causes the client to abort its
+	// dial without resetting its broker client; see handleClientOffer.
+	//
+	// Limitation: the 404 response won't be distinguishable, in proxy
+	// diagnostics, from other error conditions; and the Response.Limited
+	// response won't be distinguishable, in client diagnostics, from the
+	// applyIPLimits cases.
+	//
+	// TODO: return a MatcherLimitError for announces? A common pairing
+	// proxy that moves to a different broker does not move back when the
+	// load limiting state exits, while one that backs off continues to
+	// announce to this broker. A personal pairing proxy does return to its
+	// first broker, after InproxyProxyPersonalReturnHomePeriod; and if it
+	// backed off instead, it would not be enqueued at any broker, and its
+	// client could not be matched with it. A proxy may send both common
+	// and personal compartment announces using the same broker client,
+	// and a 404 for either one resets that broker client, so the two
+	// announce types would need to be handled together. One option is to
+	// return a MatcherLimitError for common compartment announces, and to
+	// allow personal compartment announces, which are not expected to be a
+	// significant part of the queue, up to a maximum number enqueued.
 	//
 	// TODO: add a new Response.LoadLimited flag which the proxy/client can
 	// use use log a distinct error and also ensure that it doesn't reselect
@@ -1513,7 +1615,11 @@ func (m *Matcher) addOfferEntry(offerEntry *offerEntry) error {
 	}
 
 	offerEntry.queueReference = m.offerQueue.PushBack(offerEntry)
-	m.offerQueueLen.Add(1)
+	if offerEntry.isPersonal() {
+		m.personalOfferCount.Add(1)
+	} else {
+		m.commonOfferCount.Add(1)
+	}
 
 	m.offerQueueEntryCountByIP[offerEntry.limitIP] += 1
 
@@ -1546,7 +1652,11 @@ func (m *Matcher) removeOfferEntry(aborting bool, offerEntry *offerEntry) {
 	}
 
 	m.offerQueue.Remove(offerEntry.queueReference)
-	m.offerQueueLen.Add(-1)
+	if offerEntry.isPersonal() {
+		m.personalOfferCount.Add(-1)
+	} else {
+		m.commonOfferCount.Add(-1)
+	}
 
 	offerEntry.queueReference = nil
 
@@ -1588,12 +1698,15 @@ func (m *Matcher) pendingAnswerKey(proxyID ID, connectionID ID) string {
 // personal compartment ID, providing efficient iteration over announcements
 // matching a specified list of compartment IDs. announcementMultiQueue and
 // its underlying data structures are not safe for concurrent access, with the
-// exception of announcementMultiQueue.getLen.
+// exception of announcementMultiQueue.getLen, getCommonLen and
+// getPersonalLen.
 type announcementMultiQueue struct {
 	priorityCommonCompartmentQueues map[ID]*announcementCompartmentQueue
 	commonCompartmentQueues         map[ID]*announcementCompartmentQueue
 	personalCompartmentQueues       map[ID]*announcementCompartmentQueue
 	totalEntries                    atomic.Int64
+	commonEntries                   atomic.Int64
+	personalEntries                 atomic.Int64
 	iterator                        *announcementMatchIterator
 }
 
@@ -1644,6 +1757,18 @@ func newAnnouncementMultiQueue() *announcementMultiQueue {
 
 func (q *announcementMultiQueue) getLen() int {
 	return int(q.totalEntries.Load())
+}
+
+// getCommonLen returns the number of announcements in common compartment
+// queues, including priority queues.
+func (q *announcementMultiQueue) getCommonLen() int {
+	return int(q.commonEntries.Load())
+}
+
+// getPersonalLen returns the number of announcements in personal compartment
+// queues.
+func (q *announcementMultiQueue) getPersonalLen() int {
+	return int(q.personalEntries.Load())
 }
 
 func (q *announcementMultiQueue) enqueue(announcementEntry *announcementEntry) error {
@@ -1714,6 +1839,11 @@ func (q *announcementMultiQueue) enqueue(announcementEntry *announcementEntry) e
 	}
 
 	q.totalEntries.Add(1)
+	if isCommonCompartment {
+		q.commonEntries.Add(1)
+	} else {
+		q.personalEntries.Add(1)
+	}
 
 	announcementEntry.queueReference = announcementQueueReference{
 		multiQueue:       q,
@@ -1761,6 +1891,11 @@ func (r *announcementQueueReference) dequeue() bool {
 	}
 
 	r.multiQueue.totalEntries.Add(-1)
+	if r.compartmentQueue.isCommonCompartment {
+		r.multiQueue.commonEntries.Add(-1)
+	} else {
+		r.multiQueue.personalEntries.Add(-1)
+	}
 
 	// Mark as dequeued.
 	r.entry = nil

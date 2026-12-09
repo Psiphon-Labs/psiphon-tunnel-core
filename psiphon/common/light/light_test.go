@@ -71,6 +71,28 @@ func TestLightProxy(t *testing.T) {
 	}
 }
 
+func TestProxyResolveBogons(t *testing.T) {
+
+	// resolve rejects bogon IP addresses before it uses any other Proxy
+	// state, so a minimal Proxy is sufficient.
+
+	proxy := &Proxy{config: &ProxyConfig{}}
+
+	for _, address := range []string{
+		"127.0.0.1:443",
+		"[::1]:443",
+		"[64:ff9b::7f00:1]:443",
+		"[64:ff9b::a9fe:a9fe]:443",
+		"[64:ff9b:1::808:808]:443",
+		"[::127.0.0.1]:443",
+	} {
+		_, _, err := proxy.resolve(context.Background(), address)
+		if err == nil {
+			t.Errorf("unexpected resolve success for %s", address)
+		}
+	}
+}
+
 func TestIsLoopbackAddress(t *testing.T) {
 	tests := []struct {
 		address string

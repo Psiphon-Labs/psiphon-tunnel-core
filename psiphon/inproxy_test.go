@@ -7134,6 +7134,16 @@ func newPersonalProxyReturnHomeTestManager(
 	t *testing.T, period string) (*InproxyBrokerClientManager, *InproxyBrokerClientInstance) {
 
 	t.Helper()
+	return newPersonalProxyReturnHomeJitterTestManager(t, period, nil)
+}
+
+// newPersonalProxyReturnHomeJitterTestManager is
+// newPersonalProxyReturnHomeTestManager with, when jitter is not nil, the
+// given return-to-home jitter in place of the default.
+func newPersonalProxyReturnHomeJitterTestManager(
+	t *testing.T, period string, jitter *float64) (*InproxyBrokerClientManager, *InproxyBrokerClientInstance) {
+
+	t.Helper()
 	specs := []*parameters.InproxyBrokerSpec{
 		newProviderTestBroker(t, "A"), newProviderTestBroker(t, "A"), newProviderTestBroker(t, "A")}
 	m := newProxyRaceTestManager(t, 1, specs...)
@@ -7142,11 +7152,15 @@ func newPersonalProxyReturnHomeTestManager(
 		t.Fatal(err)
 	}
 	m.config.InproxyProxyPersonalCompartmentID = id.String()
-	if err := setGateTestParameters(m.config, "return-home", map[string]interface{}{
+	applyParameters := map[string]interface{}{
 		parameters.InproxyBrokerSpecs:                   parameters.InproxyBrokerSpecsValue(specs),
 		parameters.InproxyProxyMaxBrokerClients:         1,
 		parameters.InproxyProxyPersonalReturnHomePeriod: period,
-	}); err != nil {
+	}
+	if jitter != nil {
+		applyParameters[parameters.InproxyProxyPersonalReturnHomeJitter] = *jitter
+	}
+	if err := setGateTestParameters(m.config, "return-home", applyParameters); err != nil {
 		t.Fatal(err)
 	}
 	var releaseHome func()
@@ -7176,7 +7190,8 @@ func newPersonalProxyReturnHomeTestManager(
 // interval, so returns repeat every period while the first broker stays
 // unreachable. The interval is not restarted by leaving a later broker, and
 // the mechanism is inert for common proxies, for personal clients and with
-// a zero period; a reset clears it.
+// a zero period; a reset clears it. The period has jitter applied once each
+// time the proxy leaves the first broker.
 func TestInproxyProxyPersonalReturnHome(t *testing.T) {
 	t.Run("return", func(t *testing.T) {
 		m, away := newPersonalProxyReturnHomeTestManager(t, "1h")
@@ -7252,7 +7267,7 @@ func TestInproxyProxyPersonalReturnHome(t *testing.T) {
 		// already running continues.
 		m, away := newPersonalProxyReturnHomeTestManager(t, "1h")
 		m.mutex.Lock()
-		since := time.Now().Add(-30 * time.Minute)
+		since := time.Now().Add(-10 * time.Minute)
 		m.selector.awayFromHomeSince = since
 		m.mutex.Unlock()
 		// Shared loss retains the visit and retries its provider; a
@@ -7400,13 +7415,75 @@ func TestInproxyProxyPersonalReturnHome(t *testing.T) {
 		}
 	})
 
+	t.Run("jitter", func(t *testing.T) {
+
+		// With no jitter, the proxy returns after exactly the period.
+		noJitter := 0.0
+		m, _ := newPersonalProxyReturnHomeJitterTestManager(t, "1h", &noJitter)
+		m.mutex.Lock()
+		delay := m.selector.returnHomeDelay
+		m.mutex.Unlock()
+		if delay != time.Hour {
+			t.Fatalf("unexpected return home delay without jitter: %v", delay)
+		}
+
+		// With jitter, the delay is selected once on leaving the first
+		// broker, within the jitter range of the period, and the return is
+		// due once that delay, not the period, has elapsed. Proxies that
+		// leave at the same time select different delays.
+		jitter := 0.5
+		delays := make(map[time.Duration]bool)
+		for i := 0; i < 5; i++ {
+			m, _ := newPersonalProxyReturnHomeJitterTestManager(t, "1h", &jitter)
+			m.mutex.Lock()
+			delay := m.selector.returnHomeDelay
+			m.selector.awayFromHomeSince = time.Now().Add(-delay + time.Minute)
+			dueBefore := m.selector.returnHomeDue()
+			m.selector.awayFromHomeSince = time.Now().Add(-delay - time.Minute)
+			dueAfter := m.selector.returnHomeDue()
+			unchanged := m.selector.returnHomeDelay == delay
+			m.mutex.Unlock()
+			if delay < 30*time.Minute || delay > 90*time.Minute {
+				t.Fatalf("return home delay outside jitter range: %v", delay)
+			}
+			if dueBefore || !dueAfter {
+				t.Fatalf(
+					"unexpected return home due before/after delay %v: %v %v",
+					delay, dueBefore, dueAfter)
+			}
+			if !unchanged {
+				t.Fatal("return home delay selected again")
+			}
+			delays[delay] = true
+		}
+		if len(delays) < 2 {
+			t.Fatal("return home delays are all the same")
+		}
+
+		// A jitter factor greater than 1.0 is limited to 1.0, so the delay
+		// is never negative.
+		excessJitter := 2.0
+		m, _ = newPersonalProxyReturnHomeJitterTestManager(t, "1h", &excessJitter)
+		m.mutex.Lock()
+		for i := 0; i < 100; i++ {
+			m.selector.selectReturnHomeDelay()
+			delay := m.selector.returnHomeDelay
+			if delay < 0 || delay > 2*time.Hour {
+				m.mutex.Unlock()
+				t.Fatalf("return home delay outside limited jitter range: %v", delay)
+			}
+		}
+		m.mutex.Unlock()
+	})
+
 	t.Run("reset-clears", func(t *testing.T) {
 		m, _ := newPersonalProxyReturnHomeTestManager(t, "1h")
 		if err := m.NetworkChanged(); err != nil {
 			t.Fatal(err)
 		}
 		m.mutex.Lock()
-		cleared := m.selector.awayFromHomeSince.IsZero()
+		cleared := m.selector.awayFromHomeSince.IsZero() &&
+			m.selector.returnHomeDelay == 0
 		m.mutex.Unlock()
 		if !cleared {
 			t.Fatal("reset did not clear return home state")
