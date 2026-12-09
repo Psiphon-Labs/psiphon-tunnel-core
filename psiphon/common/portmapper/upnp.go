@@ -68,6 +68,10 @@ var upnpHTTPClientKey = newCtxKey[*http.Client]("portmapper.upnpHTTPClient", nil
 // upnpHTTPClientLocked.
 var upnpGatewayKey = newCtxKey[netip.Addr]("portmapper.upnpGateway", netip.Addr{})
 
+// errUPnPNoGateway is the error of a UPnP request that does not say which
+// gateway it is for. Such a request is not sent.
+var errUPnPNoGateway = errors.New("UPnP request without a gateway")
+
 // delegatingRoundTripper implements http.RoundTripper by delegating to
 // the HTTP client stored in the request's context. This allows us to use
 // per-request HTTP client configuration with the upstream goupnp library.
@@ -513,20 +517,24 @@ func (c *Client) upnpHTTPClientLocked() *http.Client {
 				// Connect to the gateway whatever host the URL names, and
 				// take only the port from the URL. A redirect, or a URL in
 				// the device description, then cannot send a request to
-				// another host, and no host name is resolved.
+				// another host, and no host name is resolved. A request
+				// that carries no gateway is not sent.
 				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					if gw := upnpGatewayKey.Value(ctx); gw.IsValid() {
-						_, port, err := net.SplitHostPort(addr)
-						if err != nil {
-							return nil, err
-						}
-						addr = net.JoinHostPort(gw.String(), port)
+					gw := upnpGatewayKey.Value(ctx)
+					if !gw.IsValid() {
+						return nil, errUPnPNoGateway
 					}
+					_, port, err := net.SplitHostPort(addr)
+					if err != nil {
+						return nil, err
+					}
+					addr = net.JoinHostPort(gw.String(), port)
 					return dialer.DialContext(ctx, network, addr)
 				},
-				// A kept connection is reused by the host in the URL, not
-				// by the gateway it was made to, so after a gateway change
-				// it could carry a request to the previous gateway.
+				// Open a connection for every request. An idle connection
+				// would be reused for any request whose URL names the same
+				// host and port, including one for another gateway, and so
+				// could deliver that request to the wrong gateway.
 				DisableKeepAlives: true,
 			},
 		}

@@ -52,6 +52,10 @@
 //     a fixed time, and find out whether the network actually grants
 //     mappings by asking for a trial one (see Client.Verify).
 //
+//   - Send every UPnP HTTP request to the gateway, whatever host a redirect
+//     or the gateway's device description names, so that a gateway cannot
+//     direct requests to other hosts.
+//
 //   - Unlink the code from Tailscale-internal boilerplate dependencies
 //     (netns, netmon, eventbus, clientmetric, logger, and others), copying
 //     only what is strictly necessary.
