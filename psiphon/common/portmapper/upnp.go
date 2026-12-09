@@ -63,6 +63,11 @@ import (
 // supports a global HTTPClientDefault.
 var upnpHTTPClientKey = newCtxKey[*http.Client]("portmapper.upnpHTTPClient", nil)
 
+// upnpGatewayKey is a context key for the gateway that a UPnP request is
+// for. Every connection for such a request is made to that gateway; see
+// upnpHTTPClientLocked.
+var upnpGatewayKey = newCtxKey[netip.Addr]("portmapper.upnpGateway", netip.Addr{})
+
 // delegatingRoundTripper implements http.RoundTripper by delegating to
 // the HTTP client stored in the request's context. This allows us to use
 // per-request HTTP client configuration with the upstream goupnp library.
@@ -146,6 +151,7 @@ func (u *upnpMapping) MappingDebug() string {
 		u.loc)
 }
 func (u *upnpMapping) Release(ctx context.Context) {
+	ctx = upnpGatewayKey.WithValue(ctx, u.gw)
 	u.client.DeletePortMappingCtx(ctx, "", u.external.Port(), upnpProtocol(u.protocol))
 }
 
@@ -501,10 +507,27 @@ func serviceIsConnected(ctx context.Context, logf logf, svc upnpClient) bool {
 
 func (c *Client) upnpHTTPClientLocked() *http.Client {
 	if c.uPnPHTTPClient == nil {
+		dialer := &net.Dialer{Control: c.control}
 		c.uPnPHTTPClient = &http.Client{
 			Transport: &http.Transport{
-				DialContext:     (&net.Dialer{Control: c.control}).DialContext,
-				IdleConnTimeout: 2 * time.Second, // LAN is cheap
+				// Connect to the gateway whatever host the URL names, and
+				// take only the port from the URL. A redirect, or a URL in
+				// the device description, then cannot send a request to
+				// another host, and no host name is resolved.
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if gw := upnpGatewayKey.Value(ctx); gw.IsValid() {
+						_, port, err := net.SplitHostPort(addr)
+						if err != nil {
+							return nil, err
+						}
+						addr = net.JoinHostPort(gw.String(), port)
+					}
+					return dialer.DialContext(ctx, network, addr)
+				},
+				// A kept connection is reused by the host in the URL, not
+				// by the gateway it was made to, so after a gateway change
+				// it could carry a request to the previous gateway.
+				DisableKeepAlives: true,
 			},
 		}
 		if c.debug.LogHTTP {
@@ -531,6 +554,7 @@ func (c *Client) releaseSuperseded(m mapping) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 	defer cancel()
+	ctx = upnpGatewayKey.WithValue(ctx, u.gw)
 	if !upnpForwardsTo(ctx, u.client, u.external.Port(), upnpProtocol(u.protocol), u.internal) {
 		c.vlogf("not releasing the replaced UPnP mapping on port %d: it is not this client's", u.external.Port())
 		return
@@ -651,6 +675,7 @@ func (c *Client) tryUPnP(
 	metas := c.uPnPMetas
 	protocol := c.protocol
 	ctx = upnpHTTPClientKey.WithValue(ctx, c.upnpHTTPClientLocked())
+	ctx = upnpGatewayKey.WithValue(ctx, gw)
 	c.mu.Unlock()
 
 	// Wrapper for a uPnPDiscoResponse with an optional existing root
