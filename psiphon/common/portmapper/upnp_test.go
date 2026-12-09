@@ -34,6 +34,7 @@ package portmapper
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -596,6 +597,209 @@ func TestGetUPnPRootDeviceSlowResponse(t *testing.T) {
 			t.Fatal("got nil root device")
 		}
 	})
+}
+
+// TestUPnPRequestsStayOnGateway checks that a gateway which names another
+// host, in its device description or in a redirect, does not get requests
+// sent to that host: they go to the gateway, and no host name is resolved.
+func TestUPnPRequestsStayOnGateway(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// otherHost is a host that is not the gateway.
+		otherHost string
+		// desc returns the device description, given the URL of otherHost.
+		desc func(otherURL string) string
+		// redirect is whether the fetch of the description is redirected
+		// to otherHost.
+		redirect bool
+	}{
+		{
+			name:      "control URL with another address",
+			otherHost: "127.0.0.2",
+			desc: func(otherURL string) string {
+				return strings.Replace(testRootDesc,
+					"<controlURL>/ctl/IPConn</controlURL>",
+					"<controlURL>"+otherURL+"/ctl/IPConn</controlURL>", 1)
+			},
+		},
+		{
+			name:      "control URL with a host name",
+			otherHost: "upnp.invalid",
+			desc: func(otherURL string) string {
+				return strings.Replace(testRootDesc,
+					"<controlURL>/ctl/IPConn</controlURL>",
+					"<controlURL>"+otherURL+"/ctl/IPConn</controlURL>", 1)
+			},
+		},
+		{
+			name:      "URL base with a host name",
+			otherHost: "upnp.invalid",
+			desc: func(otherURL string) string {
+				return strings.Replace(testRootDesc,
+					"<specVersion>",
+					"<URLBase>"+otherURL+"</URLBase><specVersion>", 1)
+			},
+		},
+		{
+			name:      "redirect to a host name",
+			otherHost: "upnp.invalid",
+			desc:      func(string) string { return testRootDesc },
+			redirect:  true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			igd, err := NewTestIGD(t, TestIGDOptions{UPnP: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer igd.Close()
+
+			// The other host is named with the gateway's port.
+			_, port, err := net.SplitHostPort(igd.ts.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherURL := "http://" + net.JoinHostPort(test.otherHost, port)
+			desc := test.desc(otherURL)
+			if !test.redirect && desc == testRootDesc {
+				t.Fatal("the device description was not changed")
+			}
+
+			var deleted atomic.Bool
+			server := &upnpServer{
+				t:    t,
+				Desc: desc,
+				Control: map[string]map[string]any{
+					"/ctl/IPConn": {
+						"AddPortMapping":       testAddPortMappingResponse,
+						"GetExternalIPAddress": testGetExternalIPAddressResponse,
+						"GetStatusInfo":        testGetStatusInfoResponse,
+						"DeletePortMapping": func([]byte) string {
+							deleted.Store(true)
+							return ""
+						},
+					},
+				},
+			}
+			igd.SetUPnPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if test.redirect {
+					switch r.URL.Path {
+					case "/rootDesc.xml":
+						http.Redirect(w, r, otherURL+"/moved.xml", http.StatusFound)
+						return
+					case "/moved.xml":
+						r.URL.Path = "/rootDesc.xml"
+					}
+				}
+				server.ServeHTTP(w, r)
+			}))
+
+			c := newTestClient(t, igd)
+			// The deadline keeps a request that does go to the other host
+			// from waiting long for it.
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			mustProbeUPnP(t, ctx, c)
+			c.SetLocalPort(12345)
+			if _, _, err := c.createOrGetMapping(ctx); err != nil {
+				t.Fatalf("createOrGetMapping: %v", err)
+			}
+
+			// The release goes to the gateway too.
+			c.Close()
+			if !deleted.Load() {
+				t.Error("the release did not reach the gateway")
+			}
+		})
+	}
+}
+
+// TestUPnPRequestWithoutGatewayFails checks that a request which does not
+// say which gateway it is for is not sent.
+func TestUPnPRequestWithoutGatewayFails(t *testing.T) {
+	var received atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		received.Store(true)
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{})
+	c.mu.Lock()
+	httpClient := c.upnpHTTPClientLocked()
+	c.mu.Unlock()
+
+	resp, err := httpClient.Get(srv.URL)
+	if err == nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, errUPnPNoGateway) {
+		t.Fatalf("request without a gateway returned %v, want %v", err, errUPnPNoGateway)
+	}
+	if received.Load() {
+		t.Fatal("a request without a gateway reached the server")
+	}
+}
+
+// TestUPnPRequestsFollowGatewayChange checks that when two gateways
+// advertise the same host and port, each request goes to the gateway it is
+// for, and not over a connection left from a request to the other.
+func TestUPnPRequestsFollowGatewayChange(t *testing.T) {
+	listenerA, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, err := net.SplitHostPort(listenerA.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	listenerB, err := net.Listen("tcp6", net.JoinHostPort("::1", port))
+	if err != nil {
+		listenerA.Close()
+		t.Skipf("no second loopback address with the same port: %v", err)
+	}
+	for name, listener := range map[string]net.Listener{"A": listenerA, "B": listenerB} {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, name)
+		}))
+		srv.Listener.Close()
+		srv.Listener = listener
+		srv.Start()
+		defer srv.Close()
+	}
+
+	c := NewClient(Config{})
+	c.mu.Lock()
+	httpClient := c.upnpHTTPClientLocked()
+	c.mu.Unlock()
+
+	for _, test := range []struct {
+		gw   string
+		want string
+	}{
+		{"127.0.0.1", "A"},
+		{"::1", "B"},
+		{"127.0.0.1", "A"},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		ctx = upnpGatewayKey.WithValue(ctx, netip.MustParseAddr(test.gw))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.2:"+port+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("request for gateway %s: %v", test.gw, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(body) != test.want {
+			t.Errorf("request for gateway %s was answered by gateway %s, want %s", test.gw, body, test.want)
+		}
+	}
 }
 
 // TestUPnPControlRequestsUseClientHTTPClient checks that the UPnP control
