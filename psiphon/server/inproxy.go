@@ -179,7 +179,7 @@ func NewInproxyProxyQualityBrokerRoundTripper(
 			conn = &inproxyProxyQualityBrokerRoundTripperConn{Conn: conn, conns: conns}
 			if !conns.Add(conn) {
 				conn.Close()
-				return nil, errors.Trace(err)
+				return nil, errors.TraceNew("round tripper closed")
 			}
 
 			tlsConn := tls.Client(

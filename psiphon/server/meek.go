@@ -797,10 +797,10 @@ func (server *MeekServer) ServeHTTP(responseWriter http.ResponseWriter, request 
 	}
 
 	// If deletion of the session began while this request was waiting,
-	// discard this request. The session is no longer valid, and the final call
-	// to session.cachedResponse.Reset has either occurred or is pending, so any
-	// further session.cachedResponse access may deplete resources (fail to
-	// refill the pool).
+	// discard this request. The session is no longer valid, and the final
+	// call to session.cachedResponse.Release has either occurred or is
+	// pending, so any further session.cachedResponse access may deplete
+	// resources (fail to refill the pool).
 	if !session.startRequest(responseWriter, request.Body) {
 		sendErrorResponse = true
 		return
@@ -835,6 +835,19 @@ func (server *MeekServer) ServeHTTP(responseWriter http.ResponseWriter, request 
 			// Debug since errors such as "i/o timeout" occur during normal operation;
 			// also, golang network error messages may contain client IP.
 			log.WithTraceFields(LogFields{"error": err}).Debug("read request failed")
+		}
+
+		// When the session ID has not yet been sent, the client cannot
+		// retry using this session: the client has only the original meek
+		// cookie, and a retry with that cookie creates a new session.
+		// Delete the session now, instead of holding its resources until
+		// the session expires. When not fronted, this intentionally closes
+		// the request's underlying connection, and no response is sent.
+		if session.meekProtocolVersion >= MEEK_PROTOCOL_VERSION_2 &&
+			!session.sessionIDSent {
+
+			session.delete(true)
+			return
 		}
 
 		// Do not return 404 in this error case. Keep session open to allow
@@ -2491,12 +2504,17 @@ func (session *meekSession) deleteIfExpired() bool {
 }
 
 // delete releases all resources allocated by a session.
+//
+// Note: delete does not remove the session from MeekServer.sessions. The
+// session remains there, and is counted against MEEK_MAX_SESSION_COUNT,
+// until it expires and deleteExpiredSessions removes it.
 func (session *meekSession) delete(haveLock bool) {
 
-	// This final call to session.cachedResponse.Reset releases shared resources.
+	// This final call to session.cachedResponse.Release releases shared
+	// resources.
 	//
 	// This call requires exclusive access. session.lock must be obtained before
-	// calling session.cachedResponse.Reset. Once the lock is obtained, no
+	// calling session.cachedResponse.Release. Once the lock is obtained, no
 	// request for this session is being processed concurrently, and pending
 	// requests will block at session.lock.
 	//
@@ -2504,7 +2522,7 @@ func (session *meekSession) delete(haveLock bool) {
 	// or else resources may deplete (buffers won't be returned to the pool).
 	// Setting session.deleted before waiting for session.lock prevents new
 	// requests from starting. Acquiring session.lock ensures the active
-	// request has finished before the final Reset.
+	// request has finished before the final Release.
 	//
 	// Interrupt any in-progress HTTP I/O before waiting for session.lock.
 	// requestMutex synchronizes interruption with request registration, I/O
@@ -2546,9 +2564,10 @@ func (session *meekSession) delete(haveLock bool) {
 		defer session.lock.Unlock()
 	}
 
-	// Release all extended buffers back to the pool.
-	// session.cachedResponse.Reset is not safe for concurrent calls.
-	session.cachedResponse.Reset()
+	// Release all extended buffers back to the pool, and release the
+	// fixed-size buffer. session.cachedResponse.Release is not safe for
+	// concurrent calls.
+	session.cachedResponse.Release()
 }
 
 // GetMetrics implements the common.MetricsSource interface.

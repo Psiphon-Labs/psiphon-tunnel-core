@@ -29,6 +29,7 @@ import (
 	"math/bits"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -730,12 +731,27 @@ func obfuscatedSSHConnTestHelper(
 		},
 	}
 
+	// The identification line must not be sent in a write of its own: it is
+	// sent in the same write as the preamble (client) or the identification
+	// line padding (server). The write sizes are recorded and checked on
+	// both sides.
+
+	clientVersion := "SSH-2.0-TestClient"
+	serverVersion := "SSH-2.0-TestServer"
+
 	result := make(chan error, 1)
+	serverWritesResult := make(chan error, 1)
 
 	go func() {
 
 		conn, err := listener.Accept()
 		defer listener.Close()
+
+		var writeRecorder *writeRecorderConn
+		if err == nil {
+			writeRecorder = &writeRecorderConn{Conn: conn}
+			conn = writeRecorder
+		}
 
 		if err == nil {
 			conn, err = NewServerObfuscatedSSHConn(
@@ -748,13 +764,31 @@ func obfuscatedSSHConnTestHelper(
 				})
 		}
 
+		preambleLen, prefixLen := 0, 0
+		if err == nil {
+			obfuscator := conn.(*ObfuscatedSSHConn).obfuscator
+			preambleLen = len(obfuscator.preamble)
+			prefixLen = obfuscator.preambleOSSHPrefixLength
+		}
+
 		if err == nil {
 			config := &ssh.ServerConfig{
-				NoClientAuth: true,
+				NoClientAuth:  true,
+				ServerVersion: serverVersion,
 			}
 			config.AddHostKey(hostKey)
 
 			_, _, _, err = ssh.NewServerConn(conn, config)
+		}
+
+		if err == nil {
+			serverWritesResult <- checkIdentificationLineWrite(
+				writeRecorder.getWrites(),
+				prefixLen,
+				preambleLen+conn.(*ObfuscatedSSHConn).paddingLength,
+				len(serverVersion)+2)
+		} else {
+			serverWritesResult <- nil
 		}
 
 		obfuscatedConn := conn.(*ObfuscatedSSHConn)
@@ -778,6 +812,12 @@ func obfuscatedSSHConnTestHelper(
 
 		conn, err := net.DialTimeout("tcp", serverAddress, 5*time.Second)
 
+		var writeRecorder *writeRecorderConn
+		if err == nil {
+			writeRecorder = &writeRecorderConn{Conn: conn}
+			conn = writeRecorder
+		}
+
 		var paddingPRNGSeed *prng.Seed
 		if err == nil {
 			paddingPRNGSeed, err = prng.NewSeed()
@@ -796,12 +836,31 @@ func obfuscatedSSHConnTestHelper(
 			KEXPRNGSeed, err = prng.NewSeed()
 		}
 
+		preambleLen, prefixLen := 0, 0
+		if err == nil {
+			obfuscator := conn.(*ObfuscatedSSHConn).obfuscator
+			preambleLen = len(obfuscator.preamble)
+			prefixLen = obfuscator.preambleOSSHPrefixLength
+		}
+
 		if err == nil {
 			config := &ssh.ClientConfig{
 				HostKeyCallback: sshCertChecker.CheckHostKey,
+				ClientVersion:   clientVersion,
 			}
 			config.KEXPRNGSeed = KEXPRNGSeed
 			_, _, _, err = ssh.NewClientConn(conn, "", config)
+		}
+
+		if err == nil {
+			err = checkIdentificationLineWrite(
+				writeRecorder.getWrites(),
+				prefixLen,
+				preambleLen,
+				len(clientVersion)+2)
+			if err != nil {
+				err = fmt.Errorf("client: %w", err)
+			}
 		}
 
 		obfuscatedConn := conn.(*ObfuscatedSSHConn)
@@ -824,6 +883,57 @@ func obfuscatedSSHConnTestHelper(
 	if err != nil {
 		t.Fatalf("obfuscated SSH handshake failed: %s", err)
 	}
+
+	err = <-serverWritesResult
+	if err != nil {
+		t.Fatalf("server: %s", err)
+	}
+}
+
+// writeRecorderConn records the size of each write to the underlying conn.
+type writeRecorderConn struct {
+	net.Conn
+	mutex  sync.Mutex
+	writes []int
+}
+
+func (conn *writeRecorderConn) Write(b []byte) (int, error) {
+	conn.mutex.Lock()
+	conn.writes = append(conn.writes, len(b))
+	conn.mutex.Unlock()
+	return conn.Conn.Write(b)
+}
+
+func (conn *writeRecorderConn) getWrites() []int {
+	conn.mutex.Lock()
+	defer conn.mutex.Unlock()
+	return append([]int(nil), conn.writes...)
+}
+
+// checkIdentificationLineWrite checks that the initial writes are the
+// prefix, if any, in a write of its own; followed by a single write of the
+// remaining injected data together with the identification line.
+// injectedLen includes prefixLen.
+func checkIdentificationLineWrite(
+	writes []int, prefixLen, injectedLen, identificationLineLen int) error {
+
+	var expected []int
+	if prefixLen > 0 {
+		expected = append(expected, prefixLen)
+	}
+	expected = append(expected, injectedLen-prefixLen+identificationLineLen)
+
+	if len(writes) < len(expected) {
+		return fmt.Errorf("unexpected write count: %d", len(writes))
+	}
+	for i, size := range expected {
+		if writes[i] != size {
+			return fmt.Errorf(
+				"unexpected size for write %d: got %d, expected %d (writes: %v)",
+				i, writes[i], size, writes[:len(expected)])
+		}
+	}
+	return nil
 }
 
 func newConn(b []byte) net.Conn {

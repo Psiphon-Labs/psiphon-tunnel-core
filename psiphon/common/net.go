@@ -356,11 +356,68 @@ var bogonNetworks = []net.IPNet{
 
 // IsBogon checks if the specified IP is a bogon (loopback, private addresses,
 // link-local addresses, etc.)
+//
+// IsBogon does not check an IPv4 address contained in an IPv6 address, such
+// as a NAT64 address. Use IsBogon for an address that is not dialed on behalf
+// of a peer, such as a DNS answer or a client address; clients on IPv6-only
+// networks receive NAT64 addresses in DNS answers. To check a destination
+// that is dialed on behalf of a peer, use IsBogonDestination.
 func IsBogon(IP net.IP) bool {
 	for _, network := range bogonNetworks {
 		if network.Contains(IP) {
 			return true
 		}
+	}
+	return false
+}
+
+// nat64WellKnownNetwork is the NAT64 well-known prefix, RFC 6052. An address
+// in this network has an IPv4 address in its last 4 bytes.
+var nat64WellKnownNetwork = mustParseCIDR("64:ff9b::/96")
+
+// nat64LocalUseNetwork is the NAT64 local-use prefix, RFC 8215. Where the
+// IPv4 address is located in an address in this network depends on the
+// prefix length that the network operator selects.
+var nat64LocalUseNetwork = mustParseCIDR("64:ff9b:1::/48")
+
+// ipv4CompatibleNetwork is the deprecated IPv4-compatible IPv6 address
+// prefix, RFC 4291. An address in this network has an IPv4 address in its
+// last 4 bytes.
+var ipv4CompatibleNetwork = mustParseCIDR("::/96")
+
+// IsBogonDestination checks if the specified IP is a bogon, or is an IPv6
+// address that contains a bogon IPv4 address. Use IsBogonDestination to
+// check an address that is dialed, or sent packets, on behalf of a peer:
+// port forward and packet tunnel destinations, proxied destinations, and ICE
+// candidate and STUN addresses.
+func IsBogonDestination(IP net.IP) bool {
+	return IsBogon(IP) || isIPv4EmbeddedBogon(IP)
+}
+
+// isIPv4EmbeddedBogon checks if the specified IP is an IPv6 address that
+// contains a bogon IPv4 address. It checks NAT64 addresses, which a NAT64
+// translator translates to the IPv4 address, and IPv4-compatible IPv6
+// addresses, such as ::127.0.0.1, which are not expected to be translated.
+// IsBogon does not check the IPv4 address in these addresses.
+//
+// IPv4-mapped IPv6 addresses, such as ::ffff:127.0.0.1, are not checked
+// here. IsBogon checks these as IPv4 addresses.
+//
+// NAT64 addresses are not in bogonNetworks, as clients on IPv6-only networks
+// receive NAT64 addresses in DNS answers, which are checked with IsBogon.
+//
+// Limitation: every address in the NAT64 local-use prefix is reported as a
+// bogon, since the location of its IPv4 address is not known. A host whose
+// network uses the local-use prefix for NAT64 cannot dial IPv4-only
+// destinations that pass this check.
+func isIPv4EmbeddedBogon(IP net.IP) bool {
+	if nat64LocalUseNetwork.Contains(IP) {
+		return true
+	}
+	if nat64WellKnownNetwork.Contains(IP) ||
+		ipv4CompatibleNetwork.Contains(IP) {
+		IP = IP.To16()
+		return IsBogon(IP[12:16])
 	}
 	return false
 }

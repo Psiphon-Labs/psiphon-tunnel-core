@@ -59,23 +59,30 @@ func TestQUIC(t *testing.T) {
 			runQUIC(t, quicVersion, GQUICEnabled(),
 				false,
 				false, // obfuscated PSK not supported in gQUIC
+				false,
 				false)
 		})
+
+		if isIETF(quicVersion) {
+			t.Run(fmt.Sprintf("%s (drop client close)", quicVersion), func(t *testing.T) {
+				runQUIC(t, quicVersion, GQUICEnabled(), false, false, false, true)
+			})
+		}
 
 		for _, useObfuscatedPSK := range []bool{false, true} {
 			if isIETF(quicVersion) {
 				t.Run(fmt.Sprintf("%s (invoke anti-probing)|PSK=%v", quicVersion, useObfuscatedPSK), func(t *testing.T) {
-					runQUIC(t, quicVersion, GQUICEnabled(), true, useObfuscatedPSK, false)
+					runQUIC(t, quicVersion, GQUICEnabled(), true, useObfuscatedPSK, false, false)
 				})
 			}
 			if isIETF(quicVersion) {
 				t.Run(fmt.Sprintf("%s (disable gQUIC)|PSK=%v", quicVersion, useObfuscatedPSK), func(t *testing.T) {
-					runQUIC(t, quicVersion, false, false, useObfuscatedPSK, false)
+					runQUIC(t, quicVersion, false, false, useObfuscatedPSK, false, false)
 				})
 			}
 			if isIETF(quicVersion) {
 				t.Run(fmt.Sprintf("%s (require source address validation)|PSK=%v", quicVersion, useObfuscatedPSK), func(t *testing.T) {
-					runQUIC(t, quicVersion, GQUICEnabled(), false, useObfuscatedPSK, true)
+					runQUIC(t, quicVersion, GQUICEnabled(), false, useObfuscatedPSK, true, false)
 				})
 			}
 		}
@@ -88,7 +95,8 @@ func runQUIC(
 	enableGQUIC bool,
 	invokeAntiProbing bool,
 	useObfuscatedPSK bool,
-	requireSourceAddressValidation bool) {
+	requireSourceAddressValidation bool,
+	dropClientClose bool) {
 
 	initGoroutines := getGoroutines()
 
@@ -213,6 +221,15 @@ func runQUIC(
 				return errors.Trace(err)
 			}
 
+			// With dropClientClose, the server never receives the client's
+			// connection termination packet, and its connection must end
+			// with an idle timeout, not a failed write to a reaped peer.
+			var dropConn *dropWritesConn
+			if dropClientClose {
+				dropConn = &dropWritesConn{PacketConn: packetConn}
+				packetConn = dropConn
+			}
+
 			clientObfuscationKey := obfuscationKey
 			if invokeAntiProbing {
 				clientObfuscationKey = prng.HexString(32)
@@ -313,6 +330,9 @@ func runQUIC(
 
 			clientGroup.Go(func() error {
 				defer conn.Close()
+				if dropConn != nil {
+					defer dropConn.dropWrites.Store(true)
+				}
 				b := make([]byte, 1024)
 				bytesRead := 0
 				for bytesRead < bytesToSend {
@@ -490,6 +510,19 @@ func (conn *countReadsConn) ReadFrom(p []byte) (int, net.Addr, error) {
 
 func (conn *countReadsConn) getReadCount() int {
 	return int(atomic.LoadInt32(&conn.readCount))
+}
+
+// dropWritesConn silently discards packets written after dropWrites is set.
+type dropWritesConn struct {
+	net.PacketConn
+	dropWrites atomic.Bool
+}
+
+func (conn *dropWritesConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if conn.dropWrites.Load() {
+		return len(p), nil
+	}
+	return conn.PacketConn.WriteTo(p, addr)
 }
 
 func getGoroutines() []runtime.StackRecord {

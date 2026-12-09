@@ -1095,8 +1095,10 @@ func (proxy *Proxy) handleConn(ctx context.Context, conn net.Conn) (retErr error
 
 	// In addition to resolving domains, proxy.resolve rejects bogons and
 	// the proxy's configured IPs, including resolved destinations.
-	// Limitation: with NAT64, these checks see only the IPv6 destination;
-	// the gateway must restrict destinations after translation.
+	// Limitation: with NAT64, an IPv6 destination that contains an IPv4
+	// address is checked for bogons, as in common.IsBogonDestination, but
+	// not for the proxy's configured IPv4 address; the gateway must
+	// restrict destinations after translation.
 
 	upstreamAddrs, cached, err := proxy.resolve(dialCtx, normalizedDestinationAddress)
 	if err != nil {
@@ -1427,7 +1429,8 @@ func (proxy *Proxy) resolve(
 	if IP != nil {
 
 		if !proxy.config.AllowBogons &&
-			(common.IsBogon(IP) || IP.Equal(proxy.proxyIPv4) || IP.Equal(proxy.proxyIPv6)) {
+			(common.IsBogonDestination(IP) ||
+				IP.Equal(proxy.proxyIPv4) || IP.Equal(proxy.proxyIPv6)) {
 			return addrs, false, errors.TraceNew("IP is bogon or proxy address")
 		}
 
@@ -1465,7 +1468,8 @@ func (proxy *Proxy) resolve(
 
 		for _, ipAddr := range ipAddrs {
 			if !proxy.config.AllowBogons &&
-				(common.IsBogon(ipAddr.IP) || ipAddr.IP.Equal(proxy.proxyIPv4) || ipAddr.IP.Equal(proxy.proxyIPv6)) {
+				(common.IsBogonDestination(ipAddr.IP) ||
+					ipAddr.IP.Equal(proxy.proxyIPv4) || ipAddr.IP.Equal(proxy.proxyIPv6)) {
 				return addrs, false, errors.TraceNew("IP is bogon or proxy address")
 			}
 		}

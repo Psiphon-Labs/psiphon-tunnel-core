@@ -64,4 +64,6 @@ message InproxyBroker {
     optional bool match_has_quality = 150;
     optional bool inproxy_broker_is_replay = 151;
     optional int64 inproxy_broker_candidate_number = 152;
+    optional bool server_session_reused = 153;
+    optional bool server_session_reset = 154;
 }

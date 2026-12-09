@@ -1522,6 +1522,12 @@ func reapMeekSessionTestSession(t *testing.T, server *MeekServer, session *meekS
 	if len(server.bufferPool.buffers) != cap(server.bufferPool.buffers) {
 		t.Fatal("response buffers were not returned to the pool")
 	}
+	session.lock.Lock()
+	released := session.cachedResponse.buffers[0] == nil
+	session.lock.Unlock()
+	if !released {
+		t.Fatal("response buffer was not released")
+	}
 }
 
 type meekSessionTestRequestBody struct {
@@ -1610,5 +1616,181 @@ func readMeekSessionTestHTTP2Frame(t *testing.T, framer *http2.Framer) http2.Fra
 			t.Fatalf("HTTP/2 connection closed: %v", frame.ErrCode)
 		}
 		return frame
+	}
+}
+
+func TestCachedResponseDelayedAllocation(t *testing.T) {
+
+	bufferSize := 16
+	pool := NewCachedResponseBufferPool(bufferSize, 1, 1)
+	response := NewCachedResponse(bufferSize, pool)
+
+	checkAllocated := func(expected bool) {
+		t.Helper()
+		if (response.buffers[0] != nil) != expected {
+			t.Fatalf("unexpected buffer allocated state: %v", !expected)
+		}
+	}
+
+	// No buffer is allocated until response data is written. An empty
+	// response, and reads and resets of an empty CachedResponse, do not
+	// allocate.
+
+	checkAllocated(false)
+
+	n, err := response.Write(nil)
+	if err != nil || n != 0 {
+		t.Fatalf("unexpected Write result: %d, %v", n, err)
+	}
+	if response.HasPosition(0) {
+		t.Fatal("unexpected position")
+	}
+	n, err = response.CopyFromPosition(0, io.Discard)
+	if err != nil || n != 0 {
+		t.Fatalf("unexpected CopyFromPosition result: %d, %v", n, err)
+	}
+	if response.Available() != 0 {
+		t.Fatal("unexpected available data")
+	}
+	response.Reset()
+
+	checkAllocated(false)
+
+	// The buffer is allocated on the first write of response data, and is
+	// retained after a reset.
+
+	data := []byte("response")
+	n, err = response.Write(data)
+	if err != nil || n != len(data) {
+		t.Fatalf("unexpected Write result: %d, %v", n, err)
+	}
+
+	checkAllocated(true)
+	if len(response.buffers[0]) != bufferSize {
+		t.Fatalf("unexpected buffer size: %d", len(response.buffers[0]))
+	}
+
+	var cached bytes.Buffer
+	n, err = response.CopyFromPosition(0, &cached)
+	if err != nil || n != len(data) || !bytes.Equal(cached.Bytes(), data) {
+		t.Fatalf("unexpected CopyFromPosition result: %d, %v", n, err)
+	}
+
+	response.Reset()
+
+	checkAllocated(true)
+
+	// Release also releases the buffer, and may be called more than once.
+
+	response.Release()
+	checkAllocated(false)
+	response.Release()
+	checkAllocated(false)
+	if response.Available() != 0 || response.HasPosition(0) {
+		t.Fatal("unexpected available data")
+	}
+}
+
+// TestMeekSessionFailedFirstRequest checks that a session is deleted when
+// its request body read fails before the session ID has been sent, and is
+// retained, for client retries, once the session ID has been sent.
+func TestMeekSessionFailedFirstRequest(t *testing.T) {
+	for _, useHTTP2 := range []bool{false, true} {
+		for _, sessionIDSent := range []bool{false, true} {
+			name := "HTTP1"
+			if useHTTP2 {
+				name = "HTTP2"
+			}
+			if sessionIDSent {
+				name += "-session-ID-sent"
+			} else {
+				name += "-session-ID-not-sent"
+			}
+			t.Run(name, func(t *testing.T) {
+				server, httpServer, _ := newMeekSessionTestHTTPServer(t, useHTTP2)
+				session := newMeekSessionTestSession(server, "failed")
+				session.sessionIDSent = sessionIDSent
+				t.Cleanup(func() { session.clientConn.Close() })
+
+				// Cache response data so that the response buffer is
+				// allocated before the request fails.
+				if _, err := session.cachedResponse.Write([]byte{1}); err != nil {
+					t.Fatal(err)
+				}
+
+				reading := make(chan struct{})
+				handlerDone := make(chan struct{})
+				httpServer.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					r.Body = &meekSessionTestRequestBody{ReadCloser: r.Body, reading: reading}
+					defer close(handlerDone)
+					server.ServeHTTP(w, r)
+				})
+				httpServer.StartTLS()
+				client := httpServer.Client()
+				client.Timeout = time.Minute
+				t.Cleanup(client.CloseIdleConnections)
+
+				// The client sends part of the request body and then
+				// abandons the request.
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				reader, writer := io.Pipe()
+				t.Cleanup(func() { writer.Close() })
+				request, err := http.NewRequestWithContext(
+					ctx, http.MethodPost, httpServer.URL+"/failed", reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request.AddCookie(&http.Cookie{Name: "session", Value: "failed"})
+				requestDone := make(chan struct{})
+				go func() {
+					defer close(requestDone)
+					response, err := client.Do(request)
+					if err == nil {
+						response.Body.Close()
+					}
+				}()
+				if _, err := writer.Write([]byte{1}); err != nil {
+					t.Fatal(err)
+				}
+				waitForMeekSessionTest(t, reading, "request body read")
+
+				// Closing the pipe unblocks the HTTP/1 client's pending
+				// request body read, which otherwise delays client.Do.
+				cancel()
+				writer.CloseWithError(context.Canceled)
+				waitForMeekSessionTest(t, handlerDone, "request handler")
+				waitForMeekSessionTest(t, requestDone, "client request")
+
+				session.requestMutex.Lock()
+				deleted := session.deleted
+				session.requestMutex.Unlock()
+
+				closed := false
+				select {
+				case <-session.clientConn.closeBroadcast:
+					closed = true
+				default:
+				}
+
+				expectDeleted := !sessionIDSent
+				if deleted != expectDeleted || closed != expectDeleted {
+					t.Fatalf(
+						"unexpected session state: deleted %v, closed %v",
+						deleted, closed)
+				}
+
+				// The response buffer is released when the session is
+				// deleted, and is otherwise retained.
+
+				session.lock.Lock()
+				released := session.cachedResponse.buffers[0] == nil
+				session.lock.Unlock()
+				if released != expectDeleted {
+					t.Fatalf("unexpected response buffer state: released %v", released)
+				}
+			})
+		}
 	}
 }

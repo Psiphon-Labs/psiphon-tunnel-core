@@ -226,7 +226,25 @@ const (
 func (p *peerMode) isStale(now time.Time, state peerState) bool {
 	var timeout time.Duration
 	switch {
+	case state == peerEstablished && p.isIETF:
+		// quic-go's idle timeout starts at the later of the last received
+		// packet and the first ack-eliciting packet sent after it, which is,
+		// at the latest, a keep alive sent up to serverIdleTimeout/2 after
+		// the last received packet. lastPacketTime is refreshed only by
+		// received packets, so the peer entry must outlast both periods, or
+		// writes to a silent peer would fail before the connection times
+		// out; see the "unknown peer" comment in writePacket. The remaining
+		// serverIdleTimeout/2 allows for quic-go extending either period to
+		// a multiple of the PTO. connectionClosed moves the peer to pending
+		// when its connection closes, so the longer timeout doesn't retain
+		// closed peers.
+		//
+		// readPacket handles a packet for a stale peer as a new flow, which
+		// would break a live connection. As the connection times out first,
+		// an established IETF peer is not expected to be stale.
+		timeout = 2 * serverIdleTimeout
 	case state == peerEstablished:
+		// Legacy gQUIC's idle timeout starts at the last received packet.
 		timeout = serverIdleTimeout
 	case state == peerUnestablished || !p.isIETF:
 		timeout = unestablishedPeerTimeout
@@ -1166,9 +1184,8 @@ func (conn *ObfuscatedPacketConn) writePacket(
 			// One case here is a handshake retransmit or keep alive sent just
 			// before quic-go's absolute handshake timeout, after the reaper
 			// removed the peer entry. UNESTABLISHED_PEER_TIMEOUT exceeds that
-			// timeout to avoid this. An established peer entry may be reaped up to
-			// a keep alive period before quic-go's idle timeout; a PTO probe
-			// in that window fails, which is accepted: both close silently.
+			// timeout to avoid this. Similarly, an established IETF peer entry
+			// outlasts quic-go's idle timeout; see isStale.
 
 			return 0, 0, newTemporaryNetError(errors.TraceNew("unknown peer"))
 		}

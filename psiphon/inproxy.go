@@ -728,7 +728,16 @@ func inproxyBrokerSupportsProvider(broker *parameters.InproxyBrokerSpec, provide
 //     client can find them.
 //   - A personal pairing proxy that has advanced away from the first
 //     rendezvous broker returns to it after
-//     InproxyProxyPersonalReturnHomePeriod; see returnHome.
+//     InproxyProxyPersonalReturnHomePeriod, with
+//     InproxyProxyPersonalReturnHomeJitter applied; see returnHome.
+//
+// TODO: should a common pairing proxy also move to another broker while its
+// current broker is working? A common pairing proxy advances only after
+// every provider at its current broker has been tried, so proxies that have
+// advanced away from a broker do not return to it, and proxies may remain
+// unevenly distributed across brokers. Possible triggers include a period
+// with jitter, or a number of consecutive announces that end without a
+// match; a proxy could also announce at more than one broker at a time.
 //
 // Losing the shared client refreshes the provider search in every mode without
 // changing broker positions or the current broker selection; see sharedLost. A
@@ -806,6 +815,15 @@ type inproxyBrokerSelector struct {
 	// returns.
 	returnHomePeriod time.Duration
 
+	// Jitter factor applied to returnHomePeriod; see returnHomeDelay.
+	returnHomeJitter float64
+
+	// returnHomePeriod with returnHomeJitter applied, selected once each
+	// time a personal pairing proxy advances from the first rendezvous
+	// broker, so that proxies that advanced at the same moment do not all
+	// return at the same moment.
+	returnHomeDelay time.Duration
+
 	// When a personal pairing proxy last advanced from the first
 	// rendezvous broker. Zero while it is there or when the selector is
 	// not a personal pairing proxy's.
@@ -850,6 +868,7 @@ func (s *inproxyBrokerSelector) reset() {
 	s.preferBrokerOrder, s.noMatchBroker = false, nil
 	s.currentBrokerSelection = &inproxyBrokerSelectionState{}
 	s.returnHomePeriod, s.awayFromHomeSince = 0, time.Time{}
+	s.returnHomeJitter, s.returnHomeDelay = 0, 0
 }
 
 // sharedLost refreshes the search after the shared client fails or idle
@@ -978,19 +997,30 @@ func (s *inproxyBrokerSelector) initialize(config *Config, p parameters.Paramete
 	}
 	if s.personal && s.proxy {
 		s.returnHomePeriod = p.Duration(parameters.InproxyProxyPersonalReturnHomePeriod)
+		s.returnHomeJitter = p.Float(parameters.InproxyProxyPersonalReturnHomeJitter)
 	}
 	s.commonCompartmentIDs, s.personalCompartmentIDs = commonIDs, personalIDs
 	return nil
 }
 
+// selectReturnHomeDelay sets returnHomeDelay to returnHomePeriod with
+// returnHomeJitter applied. The jitter factor is limited to 1.0. With a
+// greater factor, the delay could be negative, and a proxy with a zero or
+// negative delay returns to the first rendezvous broker as soon as it
+// advances from it.
+func (s *inproxyBrokerSelector) selectReturnHomeDelay() {
+	s.returnHomeDelay = prng.JitterDuration(
+		s.returnHomePeriod, min(s.returnHomeJitter, 1.0))
+}
+
 // returnHomeDue reports whether a personal pairing proxy away from the first
-// rendezvous broker should return to it now: returnHomePeriod has elapsed
-// since it left, and the period is not zero, which disables returns.
+// rendezvous broker should return to it now: returnHomeDelay has elapsed
+// since it left, and returnHomePeriod is not zero, which disables returns.
 // Elapsed time is measured with the monotonic clock, so sleep on mobile
 // delays a return rather than forcing one.
 func (s *inproxyBrokerSelector) returnHomeDue() bool {
 	return s.personal && s.proxy && !s.awayFromHomeSince.IsZero() &&
-		s.returnHomePeriod > 0 && time.Since(s.awayFromHomeSince) >= s.returnHomePeriod
+		s.returnHomePeriod > 0 && time.Since(s.awayFromHomeSince) >= s.returnHomeDelay
 }
 
 // returnHome selects the first rendezvous broker again with a new selection
@@ -1092,17 +1122,12 @@ func (s *inproxyBrokerSelector) selectClient(config *Config, p parameters.Parame
 				// first so that a single-broker order, where
 				// every advance both leaves and arrives, never
 				// marks the proxy as away.
-				//
-				// TODO: add jitter to the return period? A
-				// proxy currently returns to the first
-				// rendezvous broker exactly
-				// InproxyProxyPersonalReturnHomePeriod after
-				// moving on to the next broker.
 				switch {
 				case (visit.index+1)%len(s.brokers) == 0:
 					s.awayFromHomeSince = time.Time{}
 				case visit.index%len(s.brokers) == 0:
 					s.awayFromHomeSince = time.Now()
+					s.selectReturnHomeDelay()
 				}
 			}
 			s.advanceBroker(visit.index+1, fmt.Sprintf(
