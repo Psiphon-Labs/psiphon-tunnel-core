@@ -1266,7 +1266,8 @@ func NoticeLightProxyStartReady() {
 }
 
 // NoticeLightProxyListening reports a bound Light proxy endpoint.
-// The address is unredacted for the host app and redacted in diagnostic files.
+// The address is unredacted for the host app, which needs the bound
+// endpoint, such as a system-assigned port, and redacted in diagnostic files.
 // The host app must also redact the address in its own diagnostics.
 func NoticeLightProxyListening(address, protocol string) {
 	singletonNoticeLogger.outputNotice(

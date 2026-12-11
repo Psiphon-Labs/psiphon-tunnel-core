@@ -1388,6 +1388,12 @@ func GenerateConfig(params *GenerateConfigParams) ([]byte, []byte, []byte, []byt
 
 		if protocol.TunnelProtocolUsesLight(tunnelProtocol) {
 			usingLight = true
+
+			// The port is signed, as a uint16, in the dial authorization.
+			if port < 1 || port > 65535 {
+				return nil, nil, nil, nil, nil, errors.TraceNew(
+					"invalid Light listener port")
+			}
 			if protocol.TunnelProtocolUsesLightTLSEgress(tunnelProtocol) {
 				if lightTLSListening {
 					return nil, nil, nil, nil, nil, errors.TraceNew(

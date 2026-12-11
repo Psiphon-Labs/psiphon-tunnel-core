@@ -3478,9 +3478,17 @@ func (controller *Controller) launchEstablishing() {
 		limitTunnelProtocols:                      p.TunnelProtocols(parameters.LimitTunnelProtocols),
 		limitTunnelDialPortNumbers: protocol.TunnelProtocolPortLists(
 			p.TunnelProtocolPortLists(parameters.LimitTunnelDialPortNumbers)),
-		limitQUICVersions: p.QUICVersions(parameters.LimitQUICVersions),
 
 		replayCandidateCount: p.Int(parameters.ReplayCandidateCount),
+	}
+
+	// Apply LimitQUICVersions to protocol selection only when it is not
+	// probabilistic. Dials flip the LimitQUICVersionsProbability coin
+	// independently, in selectQUICVersion, so a limit sampled here could
+	// differ from the limit a dial applies.
+	if p.Float(parameters.LimitQUICVersionsProbability) >= 1 {
+		controller.protocolSelectionConstraints.limitQUICVersions =
+			p.QUICVersions(parameters.LimitQUICVersions)
 	}
 	controller.protocolSelectionConstraints.initializeLightQUICLimits(p)
 

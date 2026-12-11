@@ -141,7 +141,9 @@ type Listener struct {
 //
 // When clientRandomHistory is nil, the Listener creates its own. Listeners
 // that share an obfuscationKey should share a clientRandomHistory, so that
-// a client random accepted by one is not accepted again by another.
+// a client random accepted by one is not accepted again by another. As
+// within one Listener, a client random is accepted again from the same peer
+// IP address and port; see the replay history comment below.
 //
 // When tlsCertificate is nil, the Listener generates its own, and
 // useECDSACertificate selects its key type.
@@ -491,6 +493,10 @@ func newIETFTransport(
 		// fingerprint itself, but, regardless, probers cannot ellicit any
 		// reponse from the server without providing a well-formed Initial
 		// packet with a valid Client Hello random value.
+		//
+		// Note: this applies to packets that start a new connection.
+		// quic-go's handling of packets that carry the connection ID of an
+		// existing or recently closed connection is unchanged.
 		//
 		// Limitation: once version negotiate is required, the order of
 		// quic-go operations may need to be changed in order to first check

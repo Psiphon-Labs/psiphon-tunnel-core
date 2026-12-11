@@ -4619,10 +4619,11 @@ func (sshClient *sshClient) setHandshakeState(
 	state handshakeState,
 	authorizations []string) (*handshakeStateInfo, error) {
 
-	// TODO: defer setting completed to true until all checks pass. Otherwise
-	// rejected handshakes are logged as completed and may permit port
-	// forwards before asynchronous shutdown. Port forwards may also be admitted
-	// under pre-handshake traffic rules.
+	// TODO: defer setting completed to true until all checks pass, including
+	// the provider restriction check, below, for in-proxy and Light
+	// protocols. Otherwise rejected handshakes are logged as completed and
+	// may permit port forwards before asynchronous shutdown. Port forwards
+	// may also be admitted under pre-handshake traffic rules.
 
 	sshClient.Lock()
 	completed := sshClient.handshakeState.completed

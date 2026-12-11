@@ -100,17 +100,15 @@ func TestLightProxyDestinationPolicy(t *testing.T) {
 			}
 			for _, egress := range []uint8{TransportTLS, TransportQUIC} {
 				header := &lightHeader{TunnelDialAuthorization: authorization, EgressProtocol: egress}
+				// In tunnel mode, a signed destination may be one of the
+				// proxy's own IPs. Passing the address check reaches the
+				// intentionally absent dialer; no packet is sent to the
+				// synthetic public address.
+				proxy.config.TunnelMode = true
 				_, _, _, _, _, err := proxy.dialTunnelServer(ctx, header, "127.0.0.1", LIGHT_PROTOCOL_TLS, "", false, 0, false, false)
-				if err == nil || !strings.Contains(err.Error(), "IP is bogon or proxy address") {
-					t.Fatalf("signed self destination %s, egress %d: %v", destination, egress, err)
-				}
-				proxy.config.AllowBogons = true
-				_, _, _, _, _, err = proxy.dialTunnelServer(ctx, header, "127.0.0.1", LIGHT_PROTOCOL_TLS, "", false, 0, false, false)
-				proxy.config.AllowBogons = false
-				// Passing the address check reaches the intentionally absent
-				// dialer; no packet is sent to the synthetic public address.
+				proxy.config.TunnelMode = false
 				if err == nil || !strings.Contains(err.Error(), "missing proxy") {
-					t.Fatalf("AllowBogons did not bypass self check: %v", err)
+					t.Fatalf("signed self destination %s, egress %d: %v", destination, egress, err)
 				}
 			}
 			proxy.config.AllowBogons = true
@@ -123,6 +121,25 @@ func TestLightProxyDestinationPolicy(t *testing.T) {
 	}
 	if _, _, err := proxy.resolve(ctx, "2.3.4.5:443"); err != nil {
 		t.Fatal(err)
+	}
+
+	// In tunnel mode, a signed bogon destination is still rejected.
+	authorization, err := SignTunnelDialAuthorization(privateKey, &TunnelDialAuthorization{
+		Version: TunnelDialAuthorizationVersion, IPAddress: net.ParseIP("127.0.0.1").To4(),
+		VerifyPin: prng.Bytes(32), RootObfuscationSecret: prng.Bytes(TunnelRootObfuscationSecretSize),
+		TLSPort: 443,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.config.TunnelMode = true
+	_, _, _, _, _, err = proxy.dialTunnelServer(
+		ctx,
+		&lightHeader{TunnelDialAuthorization: authorization, EgressProtocol: TransportTLS},
+		"127.0.0.1", LIGHT_PROTOCOL_TLS, "", false, 0, false, false)
+	proxy.config.TunnelMode = false
+	if err == nil || !strings.Contains(err.Error(), "IP is bogon or proxy address") {
+		t.Fatalf("signed bogon destination: %v", err)
 	}
 	if _, _, err := proxy.resolve(ctx, "127.0.0.1:443"); err == nil {
 		t.Fatal("accepted bogon")

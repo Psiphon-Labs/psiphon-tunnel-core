@@ -117,8 +117,11 @@ func (c *Conn) serverHandshake(ctx context.Context) error {
 			// calls Conn.serverHandshake, is holding c.handshakeMutex and c.in locks,
 			// and because of the serial nature of c.conn access during the handshake
 			// sequence.
+			//
+			// [Psiphon] Methods which may be called concurrently with the
+			// handshake read conn with getConn.
 			conn := c.conn
-			c.conn = newClosedConn(conn)
+			c.replaceConn(newClosedConn(conn))
 
 			// Stop any downstream fragmentation, which must not apply to the
 			// passthrough relay.

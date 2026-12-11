@@ -106,6 +106,9 @@ func (e *IrregularTunnelError) Error() string {
 // Psiphon server, with the authorization signed by a Psiphon Network key.
 // Verify pin checks protect against an authorized IP address no longer
 // belonging to a Psiphon-controlled host.
+//
+// Dial authorizations do not expire. They are distributed in server
+// entries, which clients store until the server entry is pruned.
 type TunnelDialAuthorization struct {
 	Version               uint8  `cbor:"1,keyasint,omitempty"`
 	IPAddress             []byte `cbor:"2,keyasint,omitempty"`

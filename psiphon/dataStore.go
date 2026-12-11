@@ -3608,6 +3608,9 @@ func LoadLightFallbackProxy() *StoredLightProxyEntry {
 
 // StoreCommonLightTunnelProxyEntry stores a common tunnel entry keyed by its
 // ProxyEntryHash (hash of encodedProxyEntry). A reimport extends expiry TTL.
+//
+// TODO: the number and size of stored entries are not limited. Should
+// limits be added when adding an importer for common entries?
 func StoreCommonLightTunnelProxyEntry(
 	encodedProxyEntry []byte, proxyEntryTracker int64) error {
 

@@ -481,6 +481,8 @@ type Proxy struct {
 	dnsResolver *net.Resolver
 	dnsCache    *lrucache.LRUCache[string, netTCPAddrs]
 
+	passthroughConns *common.Conns[net.Conn]
+
 	connectionNumber atomic.Int64
 	paused           atomic.Bool
 
@@ -901,6 +903,7 @@ func NewProxy(
 		}),
 		personalRegionActivity: make(map[string]*regionActivity),
 		commonRegionActivity:   make(map[string]*regionActivity),
+		passthroughConns:       common.NewConns[net.Conn](),
 	}
 
 	if common.Contains(protocols, LIGHT_PROTOCOL_TLS) {
@@ -916,6 +919,24 @@ func NewProxy(
 			tlsConfig.PassthroughDialer = config.TLSPassthroughDialer
 		} else {
 			tlsConfig.PassthroughDialer = proxy.dialer.Dial
+		}
+
+		// Track connections to the passthrough address so that they can be
+		// closed when the proxy stops.
+		passthroughDialer := tlsConfig.PassthroughDialer
+		tlsConfig.PassthroughDialer = func(
+			network, address string) (net.Conn, error) {
+
+			conn, err := passthroughDialer(network, address)
+			if err != nil {
+				return nil, errors.Trace(err)
+			}
+			conn = &passthroughConn{Conn: conn, conns: proxy.passthroughConns}
+			if !proxy.passthroughConns.Add(conn) {
+				conn.Close()
+				return nil, errors.TraceNew("proxy stopped")
+			}
+			return conn, nil
 		}
 
 		tlsConfig.PassthroughVerifyMessage = func(message []byte) bool {
@@ -1092,10 +1113,25 @@ func (proxy *Proxy) SetLimits(
 		limitDownstreamBytesPerSecond))
 }
 
+// passthroughConn is a conn that is, or may become, one end of a TLS
+// passthrough relay: the client conn or the connection to the passthrough
+// address. Close removes it from the proxy's passthroughConns.
+type passthroughConn struct {
+	net.Conn
+	conns *common.Conns[net.Conn]
+}
+
+func (conn *passthroughConn) Close() error {
+	conn.conns.Remove(conn)
+	return conn.Conn.Close()
+}
+
 // Run runs the proxy until the specified context is done.
 //
 // Only one concurrent Run call is supported.
 func (proxy *Proxy) Run(ctx context.Context) error {
+
+	proxy.passthroughConns.Reset()
 
 	type listener struct {
 		net.Listener
@@ -1296,6 +1332,14 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 	handlersMutex.Unlock()
 	handlersWaitGroup.Wait()
 
+	// End the TLS passthrough relays, which psiphon-tls runs detached from
+	// the connection handlers. Both of a relay's conns are closed, since a
+	// relay may be blocked writing to either one.
+	//
+	// Limitation: the relay goroutines are not awaited, and a passthrough
+	// dial in progress is closed only once it completes.
+	proxy.passthroughConns.CloseAll()
+
 	closeListeners()
 	waitGroup.Wait()
 
@@ -1463,6 +1507,9 @@ func (proxy *Proxy) handleConn(
 		return errors.Trace(err)
 	}
 
+	// Remove any IPv6 zone, which net.ParseIP does not accept.
+	clientIP, _, _ = strings.Cut(clientIP, "%")
+
 	geoIPData = proxy.lookupGeoIP(clientIP)
 
 	if proxy.config.EmitActivity {
@@ -1531,13 +1578,23 @@ func (proxy *Proxy) handleConn(
 		//   passthrough client. However, all early returns should be
 		//   internal/unexpected error conditions.
 		//
-		// - Passthrough relays may run indefinitely, even beyond Proxy.Run. This
-		//   is the intended design; see psiphon-tls.Conn.serverHandshake. To
+		// - Passthrough relays have no time limit while Proxy.Run is running.
+		//   This is the intended design; see psiphon-tls.Conn.serverHandshake. To
 		//   support this, psiphon-tls clears the activityConn pre-header deadline
 		//   before starting the relay. In addition, passthrough bytes continue to
-		//   be counted for the lifetime of the passthrough relay.
+		//   be counted for the lifetime of the passthrough relay. Run closes
+		//   the relays when it returns.
 
-		tlsConn := tls.Server(activityConn, proxy.tlsConfig)
+		// Track the client conn until the handshake succeeds, so that, if
+		// the handshake instead switches to passthrough, the relay's client
+		// conn is closed when the proxy stops.
+		clientConn := &passthroughConn{
+			Conn: activityConn, conns: proxy.passthroughConns}
+		if !proxy.passthroughConns.Add(clientConn) {
+			return errors.TraceNew("proxy stopped")
+		}
+
+		tlsConn := tls.Server(clientConn, proxy.tlsConfig)
 		connToClose = tlsConn
 
 		err = tlsConn.Handshake()
@@ -1547,6 +1604,7 @@ func (proxy *Proxy) handleConn(
 		if err != nil {
 			return errors.Trace(err)
 		}
+		proxy.passthroughConns.Remove(clientConn)
 
 		// Future enhancement: record SNI for failed TLS handshakes with
 		// tlsConfig.GetConfigForClient. Clone proxy.tlsConfig for each connection.
@@ -2228,6 +2286,13 @@ func (proxy *Proxy) writeTunnelProxyReport(
 	default:
 		return errors.TraceNew("unsupported ingress protocol")
 	}
+
+	// Report what the client's SNI looked like on the wire, and don't fail
+	// the connection for an unusual one. The SNI is shortened to fit the
+	// report, and invalid UTF-8 is replaced, since CBOR text must be valid
+	// UTF-8.
+	ingressSNI = common.TruncateUTF8String(
+		strings.ToValidUTF8(ingressSNI, "\uFFFD"), maxTunnelSNI)
 
 	report := &TunnelProxyReport{
 		Version:                         TunnelProxyReportVersion,

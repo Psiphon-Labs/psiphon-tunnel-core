@@ -1051,6 +1051,12 @@ func MakeDialParameters(
 
 			// Select ingress and egress TLS profiles independently.
 			//
+			// Note: egress dial parameters, including the TLS profile seed
+			// and the QUIC obfuscation seed below, are sent to the Light
+			// proxy, which applies them to its dial to the server. As with
+			// other dial parameters, they are replayed, so the proxy
+			// receives the same values on each replayed dial.
+			//
 			// Limitation: Light TLS entirely ignores CustomTLSProfiles and
 			// UseOnlyCustomTLSProfiles, since the Light header can encode
 			// only the standard TLS profiles.

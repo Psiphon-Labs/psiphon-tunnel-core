@@ -464,6 +464,12 @@ func (set *TrafficRulesSet) Validate() error {
 	}
 
 	validateFilter := func(filter *TrafficRulesFilter) error {
+
+		// TODO: this accepts every handshake parameter name, but filters are
+		// matched against handshakeState.apiParams, which keeps only the
+		// baseAndDialParams. A filter on a handshake-only parameter, such as
+		// light_proxy_id, never matches. Make those parameters available for
+		// matching.
 		for paramName := range filter.HandshakeParameters {
 			validParamName := false
 			for _, paramSpec := range handshakeRequestParams {

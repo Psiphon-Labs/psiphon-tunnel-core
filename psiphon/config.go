@@ -872,6 +872,10 @@ type Config struct {
 	EnablePersonalLightProxyTunnels bool `json:",omitempty"`
 
 	// PersonalLightProxyEntries are the encoded light proxy entries.
+	//
+	// The host app is responsible for enforcing any limits on the number and
+	// size of entries. Entry addresses may be loopback, private or
+	// link-local, for a proxy on the same local network.
 	PersonalLightProxyEntries [][]byte `json:",omitempty"`
 
 	// FallbackLightProxyEntry is an optional encoded light proxy entry for

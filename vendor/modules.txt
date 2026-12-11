@@ -58,7 +58,7 @@ github.com/Psiphon-Labs/pion-webrtc/v4/internal/mux
 github.com/Psiphon-Labs/pion-webrtc/v4/internal/util
 github.com/Psiphon-Labs/pion-webrtc/v4/pkg/media
 github.com/Psiphon-Labs/pion-webrtc/v4/pkg/rtcerr
-# github.com/Psiphon-Labs/psiphon-tls v0.0.0-20261123190542-d9f99c3443cf
+# github.com/Psiphon-Labs/psiphon-tls v0.0.0-20261211142859-bbe3686a0825
 ## explicit; go 1.26
 github.com/Psiphon-Labs/psiphon-tls
 github.com/Psiphon-Labs/psiphon-tls/internal/boring

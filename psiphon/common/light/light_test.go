@@ -32,6 +32,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -2685,8 +2686,12 @@ func runTestLightProxyPassthrough() error {
 		return errors.Trace(err)
 	}
 
+	proxyCtx, stopProxy := context.WithCancel(ctx)
+	defer stopProxy()
+	proxyDone := make(chan struct{})
 	group.Go(func() error {
-		return proxy.Run(ctx)
+		defer close(proxyDone)
+		return proxy.Run(proxyCtx)
 	})
 
 	select {
@@ -2836,8 +2841,195 @@ func runTestLightProxyPassthrough() error {
 		}
 	}
 
+	// Check that Run closes passthrough relays when it returns. The
+	// passthrough server keeps running, so only the proxy can close this
+	// relay.
+
+	relayConn, err := tls.Dial("tcp", proxyAddress, &tls.Config{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return errors.Trace(err)
+	}
+	defer relayConn.Close()
+	conn = relayConn
+	err = echo("passthrough echo 3")
+	if err != nil {
+		return errors.Trace(err)
+	}
+
+	stopProxy()
+	select {
+	case <-proxyDone:
+	case <-ctx.Done():
+		return errors.Trace(ctx.Err())
+	}
+
+	err = relayConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err != nil {
+		return errors.Trace(err)
+	}
+	var buffer [1]byte
+	_, err = relayConn.Read(buffer[:])
+	var netErr net.Error
+	if err == nil || (std_errors.As(err, &netErr) && netErr.Timeout()) {
+		return errors.TraceNew("passthrough relay was not closed")
+	}
+
 	cancel()
 	return errors.Trace(group.Wait())
+}
+
+// TestLightProxyPassthroughStalledRelay checks that Run closes a passthrough
+// relay that is blocked writing to a client which has stopped reading.
+func TestLightProxyPassthroughStalledRelay(t *testing.T) {
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	defer cancel()
+
+	_, _, webCertPEM, webKeyPEM, err := generateCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	webCert, err := tls.X509KeyPair(webCertPEM, webKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	webListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer webListener.Close()
+	go func() {
+		_ = runTLSEchoServer(ctx, webListener, &tls.Config{
+			Certificates: []tls.Certificate{webCert},
+		})
+	}()
+
+	proxyListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyAddress := proxyListener.Addr().String()
+	proxyPort := proxyListener.Addr().(*net.TCPAddr).Port
+	proxyListener.Close()
+
+	_, _, proxyCertPEM, proxyKeyPEM, err := generateCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver := newTestProxyEventReceiver(false, 0, false, "")
+	proxy, err := NewProxy(
+		&ProxyConfig{
+			ProxyID: prng.HexString(proxyIDSize),
+			DialAddresses: []ProxyAddress{
+				{IPAddress: "127.0.0.1", Port: proxyPort, Protocol: LIGHT_PROTOCOL_TLS}},
+			ObfuscationKey:     prng.HexString(32),
+			TLSCertificate:     proxyCertPEM,
+			TLSPrivateKey:      proxyKeyPEM,
+			PassthroughAddress: webListener.Addr().String(),
+			AllowBogons:        true,
+		},
+		func(string) common.GeoIPData { return common.GeoIPData{} },
+		receiver)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxyCtx, stopProxy := context.WithCancel(ctx)
+	defer stopProxy()
+	proxyDone := make(chan struct{})
+	go func() {
+		defer close(proxyDone)
+		_ = proxy.Run(proxyCtx)
+	}()
+	select {
+	case <-receiver.listening:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	// Wait for any relays from earlier tests to exit, so that the counts
+	// below are for this test's relay only.
+	waitForNoRelayGoroutines := func(message string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for countRelayGoroutines() != 0 {
+			if time.Now().After(deadline) {
+				t.Fatal(message)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitForNoRelayGoroutines("passthrough relays from earlier tests remain")
+
+	rawConn, err := net.Dial("tcp", proxyAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	conn := tls.Client(rawConn, &tls.Config{InsecureSkipVerify: true})
+	err = conn.HandshakeContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Write to the echoing passthrough server without reading its replies.
+	// Once the client's receive buffer fills, the relay blocks writing to
+	// the client, and then the client's writes block.
+	data := make([]byte, 65536)
+	for {
+		err = conn.SetWriteDeadline(time.Now().Add(1 * time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = conn.Write(data)
+		if err != nil {
+			var netErr net.Error
+			if !std_errors.As(err, &netErr) || !netErr.Timeout() {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+
+	// The relay's goroutines are running, which also checks that
+	// countRelayGoroutines matches them.
+	if countRelayGoroutines() == 0 {
+		t.Fatal("missing passthrough relay goroutines")
+	}
+
+	stopProxy()
+	select {
+	case <-proxyDone:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	// The relay goroutines exit once Run has closed the relay's conns;
+	// there is no event to wait on, so poll.
+	waitForNoRelayGoroutines("stalled passthrough relay was not closed")
+}
+
+// countRelayGoroutines returns the number of goroutines running the
+// psiphon-tls passthrough relay, which is started in serverHandshake.
+func countRelayGoroutines() int {
+	buffer := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buffer, true)
+		if n < len(buffer) {
+			buffer = buffer[:n]
+			break
+		}
+		buffer = make([]byte, 2*len(buffer))
+	}
+	count := 0
+	for _, stack := range bytes.Split(buffer, []byte("\n\n")) {
+		if bytes.Contains(stack, []byte("psiphon-tls.(*Conn).serverHandshake.func")) {
+			count++
+		}
+	}
+	return count
 }
 
 func runLightClient(
@@ -3766,5 +3958,144 @@ func TestLightActivityByteCountAssignment(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// newTestTLSPassthroughServerConn returns the server and client ends of a
+// TCP connection, with the server end wrapped in a psiphon-tls server that
+// relays invalid clients to the returned passthrough listener. When not nil,
+// wrapServerConn wraps the server end.
+func newTestTLSPassthroughServerConn(
+	t *testing.T,
+	wrapServerConn func(net.Conn) net.Conn) (*tls.Conn, net.Conn, net.Listener) {
+
+	t.Helper()
+
+	passthroughListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { passthroughListener.Close() })
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	clientConn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { clientConn.Close() })
+	serverConn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { serverConn.Close() })
+	if wrapServerConn != nil {
+		serverConn = wrapServerConn(serverConn)
+	}
+
+	_, _, certPEM, keyPEM, err := generateCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tlsConn := tls.Server(serverConn, &tls.Config{
+		Certificates:                 []tls.Certificate{cert},
+		PassthroughAddress:           passthroughListener.Addr().String(),
+		PassthroughVerifyMessage:     func([]byte) bool { return false },
+		PassthroughLogInvalidMessage: func(string) {},
+		PassthroughHistoryAddNew:     func(string, []byte) bool { return true },
+	})
+
+	return tlsConn, clientConn, passthroughListener
+}
+
+// TestTLSPassthroughInvalidRecords checks that a client sending records
+// which are invalid before the ClientHello is relayed to the passthrough
+// address, and that the TLS server does not continue to read from it.
+func TestTLSPassthroughInvalidRecords(t *testing.T) {
+
+	tlsConn, clientConn, passthroughListener :=
+		newTestTLSPassthroughServerConn(t, nil)
+
+	// An alert record with an invalid length.
+	record := []byte{21, 3, 1, 0, 1, 0}
+
+	_, err := clientConn.Write(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handshakeResult := make(chan error, 1)
+	go func() {
+		handshakeResult <- tlsConn.Handshake()
+	}()
+
+	select {
+	case err := <-handshakeResult:
+		if err == nil {
+			t.Fatal("unexpected handshake success")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handshake did not fail on an invalid record")
+	}
+
+	passthroughConn, err := passthroughListener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer passthroughConn.Close()
+	relayed := make([]byte, len(record))
+	err = passthroughConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.ReadFull(passthroughConn, relayed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(record, relayed) {
+		t.Fatal("unexpected passthrough bytes")
+	}
+}
+
+// TestTLSPassthroughConcurrentAccess checks, when run with the race
+// detector, that TLS server conn methods are safe to call while the
+// handshake switches to passthrough.
+func TestTLSPassthroughConcurrentAccess(t *testing.T) {
+
+	for i := 0; i < 20; i++ {
+
+		tlsConn, clientConn, _ := newTestTLSPassthroughServerConn(t, nil)
+
+		handshakeDone := make(chan struct{})
+		go func() {
+			defer close(handshakeDone)
+			_ = tlsConn.Handshake()
+		}()
+
+		// A first record that is not a handshake record causes the handshake
+		// to switch to passthrough.
+		_, err := clientConn.Write([]byte{23, 3, 3, 0, 1, 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for done := false; !done; {
+			select {
+			case <-handshakeDone:
+				done = true
+			default:
+				_ = tlsConn.RemoteAddr()
+			}
+		}
+		tlsConn.Close()
 	}
 }
