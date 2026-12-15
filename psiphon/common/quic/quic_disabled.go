@@ -26,6 +26,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/netip"
 	"time"
 
 	tls "github.com/Psiphon-Labs/psiphon-tls"
@@ -46,6 +47,17 @@ func GQUICEnabled() bool {
 }
 
 // Listener is a stub for the server QUIC listener; Listen never returns one.
+// See the declarations in quic.go.
+type RateLimitAction int
+
+const (
+	RateLimitCheck RateLimitAction = iota
+	RateLimitRefuse
+	RateLimitCount
+)
+
+type RateLimit func(ip netip.Addr, action RateLimitAction) bool
+
 type Listener struct {
 	net.Listener
 }
@@ -66,7 +78,8 @@ func Listen(
 	_ *tls.Certificate,
 	_ bool,
 	_ bool,
-	_ bool) (net.Listener, error) {
+	_ bool,
+	_ RateLimit) (net.Listener, error) {
 
 	return nil, errors.TraceNew("operation is not enabled")
 }

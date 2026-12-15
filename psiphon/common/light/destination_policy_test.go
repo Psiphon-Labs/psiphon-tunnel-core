@@ -226,7 +226,16 @@ func TestLightProxyMalformedDestinationRedaction(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			result := make(chan error, 1)
-			go func() { result <- proxy.handleConn(ctx, destinationPolicyTestConn{server}, 0) }()
+			proxy.preHeaderConnections.Add(1)
+			preHeader := &preHeaderConn{proxy: proxy}
+			releasedByHandler := make(chan bool, 1)
+			go func() {
+				err := proxy.handleConn(
+					ctx, destinationPolicyTestConn{server}, 0, preHeader)
+				releasedByHandler <- preHeader.released.Load()
+				preHeader.release()
+				result <- err
+			}()
 			conn := newLightConn(tls.Client(client, &tls.Config{InsecureSkipVerify: true}),
 				&lightHeader{DestinationAddress: tc.destination})
 			conn.SetDeadline(time.Now().Add(5 * time.Second))
@@ -237,6 +246,14 @@ func TestLightProxyMalformedDestinationRedaction(t *testing.T) {
 			err := <-result
 			client.Close()
 			<-drained
+			// The destination is rejected after the light proxy header is
+			// complete, by when the connection is no longer counted as a
+			// pre-header connection, and its failure is not a pre-header
+			// failure.
+			if !<-releasedByHandler || preHeader.failed ||
+				proxy.preHeaderConnections.Load() != 0 {
+				t.Fatalf("unexpected pre-header state")
+			}
 			if err == nil || !strings.Contains(err.Error(), tc.expected) ||
 				strings.Contains(err.Error(), "private.example") || strings.Contains(err.Error(), "invalid-port") {
 				t.Fatalf("unexpected destination error: %v", err)

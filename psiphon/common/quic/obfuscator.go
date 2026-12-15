@@ -159,9 +159,14 @@ type ObfuscatedPacketConn struct {
 	decoyBuffer                []byte
 	concurrentWriters          int32
 
+	// rateLimit is the optional per-IP rate limit callback; see Listen. It
+	// is set before the conn is used and not changed afterwards.
+	rateLimit RateLimit
+
 	peerModesMutex           sync.Mutex
 	peers                    [peerStateCount]map[netip.AddrPort]*peerMode
 	concurrentHandshakesByIP map[netip.Addr]int
+	rateLimitedConnections   map[ietf_quic.ConnectionTracingID]struct{}
 
 	concurrentHandshakeCount     atomic.Int32
 	sourceAddressValidationCount atomic.Int64
@@ -196,8 +201,8 @@ type ObfuscatedPacketConn struct {
 //     any.
 //
 //   - New peers must validate their source address via QUIC Retry when there
-//     are excessive concurrent QUIC handshakes in flight; see
-//     verifySourceAddress.
+//     are excessive concurrent QUIC handshakes in flight, or when their IP
+//     has exceeded the per-IP rate limit; see verifySourceAddress.
 //
 //   - Limitations: legacy gQUIC has no equivalent to
 //     GetConfigForClient/handshakeStarted. A gQUIC peer remains pending,
@@ -338,6 +343,8 @@ func newObfuscatedPacketConn(
 			conn.peers[state] = make(map[netip.AddrPort]*peerMode)
 		}
 		conn.concurrentHandshakesByIP = make(map[netip.Addr]int)
+		conn.rateLimitedConnections = make(
+			map[ietf_quic.ConnectionTracingID]struct{})
 		conn.runWaitGroup = new(sync.WaitGroup)
 		conn.stopBroadcast = make(chan struct{})
 
@@ -585,8 +592,8 @@ func (conn *ObfuscatedPacketConn) reapPeers(state peerState) {
 // invokes it once per new connection, after anti-probing, token validation,
 // and any Retry, and before allocating the connection; returning an error
 // fails the connection. handshakeStarted counts total QUIC handshakes in
-// flight, and, for address validated Initials, per source IP; and promotes
-// the peer.
+// flight, and, for address validated Initials, per source IP; checks the
+// per-IP rate limit for address validated Initials; and promotes the peer.
 //
 // Limitation: any quic-go path that drops the connection after this call
 // without running its close path would permanently leak a count. Known
@@ -638,6 +645,23 @@ func (conn *ObfuscatedPacketConn) handshakeStarted(
 			conn.limitedFlowCount.Add(1)
 			return nil, errors.TraceNew("handshake limit exceeded")
 		}
+
+		// Refuse a peer that has exceeded the per-IP rate limit. The limit
+		// is only checked here, and the connection is counted against the
+		// limit later, when its handshake completes; see handshakeFinished.
+		// An address validated Initial is not proof that its sender
+		// currently receives packets at its source address: an address
+		// validation token may be replayed, with a spoofed source address,
+		// for as long as the token is valid, and counting here would allow
+		// that sender to use up another IP's limit.
+		//
+		// Lock order: rateLimit may be called with peerModesMutex locked,
+		// and must not call back into this conn.
+		if conn.rateLimit != nil && !conn.rateLimit(ip, RateLimitRefuse) {
+			conn.limitedFlowCount.Add(1)
+			return nil, errors.TraceNew("rate limit exceeded")
+		}
+
 		conn.concurrentHandshakesByIP[ip]++
 	}
 	conn.concurrentHandshakeCount.Add(1)
@@ -646,8 +670,13 @@ func (conn *ObfuscatedPacketConn) handshakeStarted(
 
 	connConfig := *config
 	connConfig.Tracer = func(
-		context.Context, logging.Perspective, ietf_quic.ConnectionID) *logging.ConnectionTracer {
-		return conn.newConnectionTracer(address, mode, info.AddrVerified)
+		ctx context.Context, _ logging.Perspective, _ ietf_quic.ConnectionID) *logging.ConnectionTracer {
+
+		// quic-go assigns each connection a tracing ID, which is also
+		// available from the connection's context; see
+		// connectionTracingID.
+		return conn.newConnectionTracer(
+			address, mode, info.AddrVerified, connectionTracingID(ctx))
 	}
 	return &connConfig, nil
 }
@@ -655,7 +684,10 @@ func (conn *ObfuscatedPacketConn) handshakeStarted(
 // newConnectionTracer signals handshake completion and connection close.
 // All callbacks run on the connection's goroutine.
 func (conn *ObfuscatedPacketConn) newConnectionTracer(
-	address netip.AddrPort, mode *peerMode, validated bool) *logging.ConnectionTracer {
+	address netip.AddrPort,
+	mode *peerMode,
+	validated bool,
+	tracingID ietf_quic.ConnectionTracingID) *logging.ConnectionTracer {
 
 	// A reference to the peer state entry at newConnectionTracer time is
 	// retained and peer state is modified only while that entry is current,
@@ -667,13 +699,13 @@ func (conn *ObfuscatedPacketConn) newConnectionTracer(
 	return &logging.ConnectionTracer{
 		ChoseALPN: func(string) {
 			completed = true
-			conn.handshakeFinished(address, mode, validated, true)
+			conn.handshakeFinished(address, mode, validated, true, tracingID)
 		},
 		ClosedConnection: func(error) {
 			if completed {
-				conn.connectionClosed(address, mode)
+				conn.connectionClosed(address, mode, tracingID)
 			} else {
-				conn.handshakeFinished(address, mode, validated, false)
+				conn.handshakeFinished(address, mode, validated, false, tracingID)
 			}
 		},
 	}
@@ -696,12 +728,28 @@ func (conn *ObfuscatedPacketConn) peerAccepted(addr net.Addr) {
 }
 
 func (conn *ObfuscatedPacketConn) handshakeFinished(
-	address netip.AddrPort, mode *peerMode, validated, completed bool) {
+	address netip.AddrPort,
+	mode *peerMode,
+	validated, completed bool,
+	tracingID ietf_quic.ConnectionTracingID) {
 
 	conn.concurrentHandshakeCount.Add(-1)
 	ip := common.GetRateLimitAddr(address.Addr())
 	conn.peerModesMutex.Lock()
 	defer conn.peerModesMutex.Unlock()
+
+	// Each connection is counted against the per-IP rate limit here, once
+	// its completed handshake has shown that the peer receives packets at
+	// its source address; see handshakeStarted. When the limit is exceeded,
+	// the connection is closed in place of being returned from
+	// Listener.Accept; see takeRateLimitedConnection.
+	if completed &&
+		conn.rateLimit != nil && !conn.rateLimit(ip, RateLimitCount) {
+
+		conn.limitedFlowCount.Add(1)
+		conn.rateLimitedConnections[tracingID] = struct{}{}
+	}
+
 	if validated {
 		conn.concurrentHandshakesByIP[ip]--
 		if conn.concurrentHandshakesByIP[ip] <= 0 {
@@ -721,16 +769,48 @@ func (conn *ObfuscatedPacketConn) handshakeFinished(
 }
 
 func (conn *ObfuscatedPacketConn) connectionClosed(
-	address netip.AddrPort, mode *peerMode) {
+	address netip.AddrPort,
+	mode *peerMode,
+	tracingID ietf_quic.ConnectionTracingID) {
 
 	conn.peerModesMutex.Lock()
 	defer conn.peerModesMutex.Unlock()
+
+	// The connection may close without having been returned from
+	// Listener.Accept.
+	delete(conn.rateLimitedConnections, tracingID)
+
 	current, state, ok := conn.lookupPeer(address)
 	if !ok || current != mode {
 		return
 	}
 	mode.connections--
 	conn.updatePeerState(address, mode, state)
+}
+
+// connectionTracingID returns the tracing ID that quic-go assigns to each
+// connection, from the context passed to Config.Tracer or the connection's
+// context. The per-IP rate limit is by IP, while a connection that exceeded
+// the limit is recorded by its tracing ID: one peer address may have several
+// connections, each of which is to be closed, or not, individually.
+func connectionTracingID(ctx context.Context) ietf_quic.ConnectionTracingID {
+	tracingID, _ := ctx.Value(
+		ietf_quic.ConnectionTracingKey).(ietf_quic.ConnectionTracingID)
+	return tracingID
+}
+
+// takeRateLimitedConnection indicates whether the connection exceeded the
+// per-IP rate limit when its handshake completed; see handshakeFinished.
+// quic-go signals handshake completion before the connection is available
+// to accept.
+func (conn *ObfuscatedPacketConn) takeRateLimitedConnection(
+	tracingID ietf_quic.ConnectionTracingID) bool {
+
+	conn.peerModesMutex.Lock()
+	defer conn.peerModesMutex.Unlock()
+	_, ok := conn.rateLimitedConnections[tracingID]
+	delete(conn.rateLimitedConnections, tracingID)
+	return ok
 }
 
 // updatePeerState moves the peer to appropriate state: established while a
@@ -761,22 +841,44 @@ func (conn *ObfuscatedPacketConn) updatePeerState(
 // allocations, particularly due to Initial packets from spoofed source
 // addresses, which are not subject to MAX_CONCURRENT_HANDSHAKES_PER_IP.
 //
+// verifySourceAddress also returns true when the source IP has exceeded the
+// per-IP rate limit, so that the peer is refused, in handshakeStarted,
+// before its handshake. The limit is only checked here; see
+// handshakeStarted.
+//
 // quic-go invokes this callback only after the anti-probing check, so a
 // prober without the obfuscation key cannot trigger source address
 // validation.
 //
 // sourceAddressValidationCount counts validations required, not Retry
 // packets sent; quic-go drops the Retry when its send queue is full.
-func (conn *ObfuscatedPacketConn) verifySourceAddress(_ net.Addr) bool {
-	if int(conn.concurrentHandshakeCount.Load()) < sourceAddressValidationTriggerConcurrentHandshakes {
+func (conn *ObfuscatedPacketConn) verifySourceAddress(addr net.Addr) bool {
+	if int(conn.concurrentHandshakeCount.Load()) < sourceAddressValidationTriggerConcurrentHandshakes &&
+		!conn.isRateLimited(addr) {
+
 		return false
 	}
 	conn.sourceAddressValidationCount.Add(1)
 	return true
 }
 
+// isRateLimited checks, without counting a connection, whether the source
+// IP has exceeded the per-IP rate limit.
+func (conn *ObfuscatedPacketConn) isRateLimited(addr net.Addr) bool {
+	if conn.rateLimit == nil {
+		return false
+	}
+	udpAddr, ok := addr.(*net.UDPAddr)
+	if !ok {
+		return false
+	}
+	ip := common.GetRateLimitAddr(peerAddress(udpAddr).Addr())
+	return !conn.rateLimit(ip, RateLimitCheck)
+}
+
 // counterMetrics resets the counters it returns. Limited flows are those
-// refused at MAX_CONCURRENT_HANDSHAKES or MAX_CONCURRENT_HANDSHAKES_PER_IP.
+// refused at MAX_CONCURRENT_HANDSHAKES or MAX_CONCURRENT_HANDSHAKES_PER_IP,
+// or by the per-IP rate limit.
 func (conn *ObfuscatedPacketConn) counterMetrics() common.LogFields {
 	return common.LogFields{
 		"quic_dropped_flow_count":              conn.droppedFlowCount.Swap(0),

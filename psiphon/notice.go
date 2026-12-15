@@ -101,6 +101,11 @@ func GetEmitNetworkParameters() bool {
 // SetNoticeWriter sets a target writer to receive notices. By default,
 // notices are written to stderr. Notices are newline delimited.
 //
+// Apps that act on notices must use only the noticeType and the data fields
+// of structured notices. The message text of Info, Warning and Error notices
+// is for diagnostics only. That text is not an interface: it must not be
+// parsed, and it may change at any time.
+//
 // writer specifies an alternate io.Writer where notices are to be written.
 //
 // Writes are synchronous and may occur while notice or controller locks are
@@ -434,21 +439,26 @@ func nonConstantSprintf(format, _ string, args ...interface{}) string {
 	return fmt.Sprintf(format, args...)
 }
 
-// NoticeInfo is an informational message
+// NoticeInfo is an informational message. The message text is for
+// diagnostics only and must not be parsed; see SetNoticeWriter.
 func NoticeInfo(format string, args ...interface{}) {
 	singletonNoticeLogger.outputNotice(
 		"Info", noticeIsDiagnostic,
 		"message", nonConstantSprintf(format, "", args...))
 }
 
-// NoticeWarning is a warning message; typically a recoverable error condition
+// NoticeWarning is a warning message; typically a recoverable error
+// condition. The message text is for diagnostics only and must not be
+// parsed; see SetNoticeWriter.
 func NoticeWarning(format string, args ...interface{}) {
 	singletonNoticeLogger.outputNotice(
 		"Warning", noticeIsDiagnostic,
 		"message", nonConstantSprintf(format, "", args...))
 }
 
-// NoticeError is an error message; typically an unrecoverable error condition
+// NoticeError is an error message; typically an unrecoverable error
+// condition. The message text is for diagnostics only and must not be
+// parsed; see SetNoticeWriter.
 func NoticeError(format string, args ...interface{}) {
 	singletonNoticeLogger.outputNotice(
 		"Error", noticeIsDiagnostic,
@@ -1321,6 +1331,37 @@ func NoticeLightProxyActivity(
 		"bytesDurationMilliseconds", bytesDurationMilliseconds,
 		"personalRegionActivity", personalRegionActivity,
 		"commonRegionActivity", commonRegionActivity)
+}
+
+// NoticeLightProxyEventCounts reports counts of hosted Light proxy events
+// that are not reported individually: connections rejected while paused, by
+// the per-IP rate limit, by the pre-header connection limit, and by the TLS
+// passthrough relay limit; connections that failed before completing the
+// Light proxy header; and irregular connections, by irregularity. The counts
+// are for the period since the previous notice. The notice is emitted about
+// once per minute and when the proxy stops, is not emitted when there are no
+// events to report, and requires EmitLightProxyActivity. This is a
+// diagnostic notice.
+func NoticeLightProxyEventCounts(
+	rejectedPaused int64,
+	rejectedRateLimited int64,
+	rejectedPreHeaderLimit int64,
+	rejectedRelayLimit int64,
+	preHeaderFailures int64,
+	irregularConnections map[string]int64) {
+
+	if irregularConnections == nil {
+		irregularConnections = map[string]int64{}
+	}
+
+	singletonNoticeLogger.outputNotice(
+		"LightProxyEventCounts", noticeIsDiagnostic,
+		"rejectedPaused", rejectedPaused,
+		"rejectedRateLimited", rejectedRateLimited,
+		"rejectedPreHeaderLimit", rejectedPreHeaderLimit,
+		"rejectedRelayLimit", rejectedRelayLimit,
+		"preHeaderFailures", preHeaderFailures,
+		"irregularConnections", irregularConnections)
 }
 
 // NoticeLightProxyTotalActivity reports the hosted Light proxy's current

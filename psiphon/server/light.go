@@ -112,7 +112,8 @@ func listenLightQUICTunnel(
 		&tlsCertificate,
 		false,
 		false,
-		false)
+		false,
+		nil)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

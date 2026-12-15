@@ -898,7 +898,12 @@ type Config struct {
 	// It does not start the proxy. UpstreamProxyURL must be empty.
 	EnableRunningLightProxy bool `json:",omitempty"`
 
-	// EmitLightProxyActivity enables LightProxyActivity notices for app activity monitoring.
+	// EmitLightProxyActivity enables LightProxyActivity notices for app
+	// activity monitoring, and LightProxyEventCounts notices, which report
+	// counts of rejected, failed pre-header and irregular connections.
+	// LightProxyEventCounts is a diagnostic notice. When
+	// EmitLightProxyActivity is not set, these counts are instead logged in
+	// an Info notice, for diagnostics.
 	EmitLightProxyActivity bool `json:",omitempty"`
 
 	// LightProxyDialAddresses specifies the proxy's public endpoints.

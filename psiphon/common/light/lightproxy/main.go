@@ -696,7 +696,8 @@ func (r *proxyEventReceiver) Resumed() {
 func (r *proxyEventReceiver) Accepted() {
 }
 
-func (r *proxyEventReceiver) Rejected() {
+func (r *proxyEventReceiver) EventCounts(counts *light.ProxyEventCounts) {
+	r.logf("[EventCounts] %+v\n", *counts)
 }
 
 func (r *proxyEventReceiver) Activity(stats *light.ActivityStats) {

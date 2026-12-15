@@ -503,8 +503,17 @@ func (tunnel *Tunnel) Close(isDiscarded bool) {
 		// tunnel.conn.Close() may get called multiple times, which is allowed.
 		tunnel.conn.Close()
 
-		err := tunnel.sshClient.Wait()
-		if err != nil {
+		// Wait for the SSH client to stop. Wait always returns an error,
+		// which, at this point, typically results from the Close calls above
+		// and is not a failure. Log only a connection error which was
+		// recorded before the SSH client was closed; see
+		// ssh.Conn.ConnectionError.
+		_ = tunnel.sshClient.Wait()
+		err := tunnel.sshClient.ConnectionError()
+		if err != nil &&
+			!std_errors.Is(err, io.EOF) &&
+			!std_errors.Is(err, net.ErrClosed) {
+
 			NoticeWarning("close tunnel ssh error: %s", err)
 		}
 	}

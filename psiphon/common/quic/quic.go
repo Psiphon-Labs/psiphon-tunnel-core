@@ -50,6 +50,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -130,6 +131,30 @@ func getALPN(versionNumber uint32) string {
 // quic_test overrides the server idle timeout.
 var serverIdleTimeout = SERVER_IDLE_TIMEOUT
 
+// RateLimitAction specifies what a RateLimit call does; see Listen.
+type RateLimitAction int
+
+const (
+	// RateLimitCheck only checks the limit. A peer that has exceeded its
+	// limit must validate its source address. The call must not add state
+	// for the IP, which may be spoofed.
+	RateLimitCheck RateLimitAction = iota
+
+	// RateLimitRefuse only checks the limit, as with RateLimitCheck. When
+	// the limit is exceeded, the connection is refused, before its
+	// handshake.
+	RateLimitRefuse
+
+	// RateLimitCount counts one connection against the limit. When the
+	// limit is exceeded, the connection is closed.
+	RateLimitCount
+)
+
+// RateLimit is a per-IP rate limit callback; see Listen. RateLimit is called
+// with the rate limit IP of a peer, see common.GetRateLimitAddr, and returns
+// false when that IP has exceeded its limit.
+type RateLimit func(ip netip.Addr, action RateLimitAction) bool
+
 // Listener is a net.Listener.
 type Listener struct {
 	quicListener
@@ -147,6 +172,25 @@ type Listener struct {
 //
 // When tlsCertificate is nil, the Listener generates its own, and
 // useECDSACertificate selects its key type.
+//
+// rateLimit is an optional per-IP rate limit, for IETF QUIC only. When nil,
+// no rate limit is applied. See RateLimit and RateLimitAction. rateLimit may
+// be called concurrently and with Listener locks held; it must not block or
+// call back into the Listener.
+//
+// The limit is applied to each connection once, before Accept returns it:
+//
+//   - A peer whose IP has exceeded its limit must validate its source
+//     address, via QUIC Retry, and its validated Initial is then refused,
+//     before its QUIC handshake starts. These calls only check the limit.
+//   - Each connection is counted, and closed when the limit is exceeded,
+//     when its QUIC handshake completes, which shows that the peer
+//     receives packets at its source address. Connections are not counted
+//     earlier, as the source address of an Initial packet may be spoofed,
+//     including when it carries a replayed address validation token.
+//
+// All of these follow the anti-probing check, so a peer without the
+// obfuscation key cannot cause or observe rate limiting.
 func Listen(
 	logger common.Logger,
 	irregularTunnelLogger func(string, error, common.LogFields),
@@ -159,7 +203,8 @@ func Listen(
 	tlsCertificate *tls.Certificate,
 	enableGQUIC bool,
 	enable0RTT bool,
-	useECDSACertificate bool) (net.Listener, error) {
+	useECDSACertificate bool,
+	rateLimit RateLimit) (net.Listener, error) {
 
 	var gQUICCertificate tls.Certificate
 	if tlsCertificate != nil {
@@ -233,6 +278,9 @@ func Listen(
 		packetConn.Close()
 		return nil, errors.Trace(err)
 	}
+
+	// Set before any packet is read and so before rateLimit is used.
+	obfuscatedPacketConn.rateLimit = rateLimit
 
 	obfuscatedOOBPacketConn := NewObfuscatedOOBCapablePacketConn(
 		obfuscatedPacketConn)
@@ -382,15 +430,28 @@ func generateCertificate(useECDSA bool) (tls.Certificate, error) {
 // handle each net.Conn will perform the blocking AcceptStream.
 func (listener *Listener) Accept() (net.Conn, error) {
 
-	connection, err := listener.quicListener.Accept()
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
+	for {
+		connection, err := listener.quicListener.Accept()
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
 
-	return &Conn{
-		connection:           connection,
-		deferredAcceptStream: true,
-	}, nil
+		// Close, and don't return, a connection that exceeded the per-IP
+		// rate limit when its handshake completed; see Listen.
+		if ietfConnection, ok := connection.(*ietfQUICConnection); ok {
+			tracingID := connectionTracingID(
+				ietfConnection.Connection.Context())
+			if listener.packetConn.takeRateLimitedConnection(tracingID) {
+				_ = connection.Close()
+				continue
+			}
+		}
+
+		return &Conn{
+			connection:           connection,
+			deferredAcceptStream: true,
+		}, nil
+	}
 }
 
 func (listener *Listener) Close() error {
@@ -480,8 +541,9 @@ func newIETFTransport(
 		Conn: conn,
 
 		// Source address validation is required only under load burst
-		// conditions, and isn't triggered until after anti-probing checks.
-		// See ObfuscatedPacketConn.verifySourceAddress.
+		// conditions, or for a peer that has exceeded the per-IP rate
+		// limit, and isn't triggered until after anti-probing checks. See
+		// ObfuscatedPacketConn.verifySourceAddress.
 		VerifySourceAddress: verifySourceAddress,
 
 		// The quic-go server may respond with a version negotiation packet

@@ -176,8 +176,33 @@ func (c *Conn) serverHandshake(ctx context.Context) error {
 				passthroughReadBuffer = nil
 
 				go func() {
-					_, _ = io.Copy(passthroughConn, conn)
+					_, err := io.Copy(passthroughConn, conn)
+
+					// [Psiphon]
+					//
+					// When the client has closed its write side, close
+					// only the write side of passthroughConn, so that the
+					// passthrough target receives the end of the client's
+					// data and may still respond, as it would to the
+					// client directly. The relay continues, and ends when
+					// the copy from passthroughConn ends.
+					//
+					// Otherwise, when the copy has failed, or
+					// passthroughConn does not support closing its write
+					// side, end the relay. Both conns are closed, as the
+					// other copy may be blocked writing to a client that
+					// has stopped reading.
+					if err == nil {
+						closeWriter, ok := passthroughConn.(interface {
+							CloseWrite() error
+						})
+						if ok && closeWriter.CloseWrite() == nil {
+							return
+						}
+					}
 					passthroughConn.Close()
+					conn.Close()
+					// [Psiphon]
 				}()
 				_, _ = io.Copy(conn, passthroughConn)
 			}()

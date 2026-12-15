@@ -1424,7 +1424,8 @@ func newQuicEchoServer() (*quicEchoServer, error) {
 		nil,
 		false,
 		true,
-		false)
+		false,
+		nil)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

@@ -1352,7 +1352,7 @@ var defaultParameters = map[string]struct {
 	LightTunnelProxyPreHeaderDeadlineMax:      {value: 120 * time.Second, minimum: time.Duration(0)},
 	LightTunnelProxyUpstreamDialTimeout:       {value: 10 * time.Second, minimum: 1 * time.Second, flags: useNetworkLatencyMultiplier},
 	LightTunnelProxyRelayInactivityTimeout:    {value: 5 * time.Minute, minimum: 1 * time.Second, flags: useNetworkLatencyMultiplier},
-	LightTunnelProxyPerIPRateLimitQuantity:    {value: 100000, minimum: 0},
+	LightTunnelProxyPerIPRateLimitQuantity:    {value: 300, minimum: 0},
 	LightTunnelProxyPerIPRateLimitInterval:    {value: 1 * time.Minute, minimum: 1 * time.Second},
 	LightTunnelProxyPerIPMaxConcurrent:        {value: 50000, minimum: 0},
 	LightTunnelProxyTotalActivityNoticePeriod: {value: 5 * time.Minute, minimum: 1 * time.Second},

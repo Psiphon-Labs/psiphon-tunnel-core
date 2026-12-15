@@ -265,7 +265,8 @@ func (server *TunnelServer) Run() error {
 				nil,
 				enableGQUIC,
 				true,
-				support.Config.UseECDSAWebServerCertificates)
+				support.Config.UseECDSAWebServerCertificates,
+				nil)
 			if err != nil {
 				return errors.Trace(err)
 			}

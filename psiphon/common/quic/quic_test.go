@@ -115,7 +115,8 @@ func TestIETFQUICExporterAndPin(t *testing.T) {
 		&tlsCertificate,
 		false,
 		false,
-		false)
+		false,
+		nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +447,8 @@ func runQUIC(
 		nil,
 		enableGQUIC,
 		true,
-		false)
+		false,
+		nil)
 	if err != nil {
 		t.Fatalf("Listen failed: %s", err)
 	}
@@ -929,7 +931,8 @@ func TestQUICPeerLimits(t *testing.T) {
 		nil,
 		false,
 		true,
-		false)
+		false,
+		nil)
 	if err != nil {
 		t.Fatalf("Listen failed: %s", err)
 	}
@@ -1299,7 +1302,8 @@ func TestQUICInitialWithoutClientHello(t *testing.T) {
 		nil,
 		false,
 		true,
-		false)
+		false,
+		nil)
 	if err != nil {
 		t.Fatalf("Listen failed: %s", err)
 	}

@@ -1013,6 +1013,10 @@ func (controller *Controller) newLightProxy(
 	p := config.GetParameters().Get()
 	defer p.Close()
 
+	// The per-IP rate limit applies to all connections to the proxy,
+	// including, for TLS, those from peers that do not present the
+	// obfuscation key. A LightTunnelProxyPerIPRateLimitQuantity of 0 disables
+	// the rate limit.
 	perIPRateLimitQuantity := p.Int(parameters.LightTunnelProxyPerIPRateLimitQuantity)
 	perIPMaxConcurrent := p.Int(parameters.LightTunnelProxyPerIPMaxConcurrent)
 	reportPaddingMinBytes := p.Int(parameters.LightTunnelProxyReportPaddingMinBytes)

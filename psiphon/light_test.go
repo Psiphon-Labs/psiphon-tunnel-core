@@ -693,8 +693,8 @@ func (r *testLightProxyEventReceiver) Accepted() {
 	fmt.Printf("[Accepted]\n")
 }
 
-func (r *testLightProxyEventReceiver) Rejected() {
-	fmt.Printf("[Rejected]\n")
+func (r *testLightProxyEventReceiver) EventCounts(counts *light.ProxyEventCounts) {
+	fmt.Printf("[EventCounts] %+v\n", *counts)
 }
 
 func (receiver *testLightProxyEventReceiver) Activity(
@@ -3053,9 +3053,24 @@ func TestLightProxyActivity(t *testing.T) {
 					ProxyCompletedLightHeader: time.Now(),
 					BytesRead:                 1, BytesWritten: 2,
 				})
+				// Irregular connections are reported only in event counts.
 				receiver.IrregularConnection("", common.GeoIPData{}, "test irregularity")
 				if emitDiagnostics {
-					check([]string{"Info", "Warning"})
+					check([]string{"Info"})
+				} else {
+					check(nil)
+				}
+				receiver.EventCounts(&light.ProxyEventCounts{
+					RejectedPaused: 1,
+					IrregularConnections: map[string]int64{
+						"test irregularity": 1},
+				})
+				// Without EmitLightProxyActivity, the counts are logged in
+				// an Info notice.
+				if emitDiagnostics && emitActivity {
+					check([]string{"LightProxyEventCounts"})
+				} else if emitDiagnostics {
+					check([]string{"Info"})
 				} else {
 					check(nil)
 				}
@@ -3478,5 +3493,97 @@ func setCommonLightTunnelProxyEntryExpiry(t *testing.T, hash []byte, expires tim
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestLightProxyEventCountsNotice checks the data fields of the
+// LightProxyEventCounts notice, and the default per-IP rate limit for a
+// Controller-hosted Light proxy.
+func TestLightProxyEventCountsNotice(t *testing.T) {
+
+	emitDiagnostics := GetEmitDiagnosticNotices()
+	emitNetworkParameters := GetEmitNetworkParameters()
+	SetEmitDiagnosticNotices(true, false)
+	defer SetEmitDiagnosticNotices(emitDiagnostics, emitNetworkParameters)
+
+	params, err := parameters.NewParameters(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := params.Get()
+	quantity := p.Int(parameters.LightTunnelProxyPerIPRateLimitQuantity)
+	interval := p.Duration(parameters.LightTunnelProxyPerIPRateLimitInterval)
+	p.Close()
+	if quantity != 300 || interval != 1*time.Minute {
+		t.Fatalf("unexpected default rate limit: %d per %v", quantity, interval)
+	}
+
+	config := &Config{params: params, EmitLightProxyActivity: true}
+
+	var notices []map[string]interface{}
+	err = SetNoticeWriter(NewNoticeReceiver(func(encoded []byte) {
+		name, data, err := GetNotice(encoded)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if name == "LightProxyEventCounts" {
+			notices = append(notices, data)
+		}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ResetNoticeWriter()
+
+	receiver := newLightProxyEventReceiver(config)
+
+	// Each count has a distinct value, so that a count reported in the
+	// wrong field is detected.
+	receiver.EventCounts(&light.ProxyEventCounts{
+		RejectedPaused:         1,
+		RejectedRateLimited:    2,
+		RejectedPreHeaderLimit: 3,
+		RejectedRelayLimit:     4,
+		PreHeaderFailures:      5,
+		IrregularConnections: map[string]int64{
+			"test irregularity": 6},
+	})
+	receiver.EventCounts(&light.ProxyEventCounts{RejectedPaused: 1})
+
+	if len(notices) != 2 {
+		t.Fatalf("unexpected notice count: %d", len(notices))
+	}
+
+	data := notices[0]
+	for key, value := range map[string]float64{
+		"rejectedPaused":         1,
+		"rejectedRateLimited":    2,
+		"rejectedPreHeaderLimit": 3,
+		"rejectedRelayLimit":     4,
+		"preHeaderFailures":      5,
+	} {
+		if data[key] != value {
+			t.Fatalf("unexpected %s: %v", key, data[key])
+		}
+	}
+	irregularConnections, ok :=
+		data["irregularConnections"].(map[string]interface{})
+	if !ok || len(irregularConnections) != 1 ||
+		irregularConnections["test irregularity"] != float64(6) {
+		t.Fatalf("unexpected irregularConnections: %v",
+			data["irregularConnections"])
+	}
+	if len(data) != 6 {
+		t.Fatalf("unexpected data fields: %v", data)
+	}
+
+	// With no irregular connections, the field is an empty object.
+	irregularConnections, ok =
+		notices[1]["irregularConnections"].(map[string]interface{})
+	if !ok || len(irregularConnections) != 0 {
+		t.Fatalf("unexpected irregularConnections: %v",
+			notices[1]["irregularConnections"])
 	}
 }

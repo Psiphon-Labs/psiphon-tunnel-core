@@ -2321,11 +2321,26 @@ func brokerRateLimit(
 		return nil
 	}
 
+	// The rate limiter is stored for two intervals and its expiry is renewed,
+	// with a cache write, only once less than one interval remains, so that
+	// it is retained, with its state, until limitIP has been idle for at
+	// least one interval, by when its burst is restored, without a cache
+	// write for every request.
+
 	var rateLimiter *rate.Limiter
 
-	entry, ok := rateLimiters.Get(limitIP)
+	entry, expiration, ok := rateLimiters.GetWithExpiration(limitIP)
 	if ok {
 		rateLimiter = entry
+
+		// The rate limit may have changed since the rate limiter was
+		// created, and the rate limiter may be retained indefinitely.
+		// Apply a changed rate limit, retaining the rate limiter's state.
+		limit := rate.Limit(float64(quantity) / interval.Seconds())
+		if rateLimiter.Limit() != limit || rateLimiter.Burst() != quantity {
+			rateLimiter.SetLimit(limit)
+			rateLimiter.SetBurst(quantity)
+		}
 	} else {
 
 		// Not all callers hold a lock, so use Add, which returns the
@@ -2335,10 +2350,16 @@ func brokerRateLimit(
 		rateLimiter, _ = rateLimiters.Add(
 			limitIP,
 			rate.NewLimiter(rate.Limit(limit), quantity),
-			interval)
+			2*interval)
 	}
 
-	if !rateLimiter.Allow() {
+	allowed := rateLimiter.Allow()
+
+	if ok && time.Until(expiration) < interval {
+		rateLimiters.Set(limitIP, rateLimiter, 2*interval)
+	}
+
+	if !allowed {
 		return errors.TraceNew("rate exceeded for IP")
 	}
 

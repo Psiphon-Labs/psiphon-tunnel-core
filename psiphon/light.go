@@ -989,12 +989,40 @@ func (r *lightProxyEventReceiver) Resumed() {
 func (r *lightProxyEventReceiver) Accepted() {
 }
 
-func (r *lightProxyEventReceiver) Rejected() {
+func (r *lightProxyEventReceiver) EventCounts(counts *light.ProxyEventCounts) {
+	if !r.config.EmitLightProxyActivity {
+
+		// The app has not requested LightProxyEventCounts notices. These
+		// counts are the only record of rejected, failed pre-header and
+		// irregular connections, so log them for diagnostics: without
+		// them, a proxy that is failing its clients would show nothing.
+		// As with any Info notice, this message is not to be parsed.
+		NoticeInfo(
+			"light proxy: event counts: "+
+				"rejectedPaused=%d rejectedRateLimited=%d "+
+				"rejectedPreHeaderLimit=%d rejectedRelayLimit=%d "+
+				"preHeaderFailures=%d irregularConnections=%v",
+			counts.RejectedPaused,
+			counts.RejectedRateLimited,
+			counts.RejectedPreHeaderLimit,
+			counts.RejectedRelayLimit,
+			counts.PreHeaderFailures,
+			counts.IrregularConnections)
+		return
+	}
+	NoticeLightProxyEventCounts(
+		counts.RejectedPaused,
+		counts.RejectedRateLimited,
+		counts.RejectedPreHeaderLimit,
+		counts.RejectedRelayLimit,
+		counts.PreHeaderFailures,
+		counts.IrregularConnections)
 }
 
 func (r *lightProxyEventReceiver) Connection(stats *light.ConnectionStats) {
 	if stats.ProxyCompletedLightHeader.IsZero() {
-		// light.Proxy.Run logs pre-header failures through WarningLog.
+		// Pre-header failures, which any peer can cause, are not logged
+		// individually. light.Proxy counts them in EventCounts.
 		return
 	}
 	NoticeInfo(
@@ -1065,9 +1093,10 @@ func lightProxyRegionActivityChanged(
 func (r *lightProxyEventReceiver) IrregularConnection(
 	_ string,
 	_ common.GeoIPData,
-	irregularity string) {
+	_ string) {
 
-	NoticeWarning("light proxy: irregular connection: %s", irregularity)
+	// Irregular connections, which any peer can cause, are not logged
+	// individually. light.Proxy also counts them in EventCounts.
 }
 
 func (r *lightProxyEventReceiver) DebugLog(_ string, _ string) {

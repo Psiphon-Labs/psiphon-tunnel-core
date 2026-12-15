@@ -22,12 +22,16 @@ package light
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	std_errors "errors"
 	"net"
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,18 +65,31 @@ const (
 	defaultInactivityTimeout       = 5 * time.Minute // Matches server.SSH_CONNECTION_READ_DEADLINE, the longer, post API handshake server inactivity timeout.
 	defaultUpstreamDialTimeout     = 5 * time.Second
 	defaultRelayBufferSize         = 16384
-	rateLimiterMaxCacheEntries     = 1000000
+	rateLimiterMaxCacheEntries     = 100000
 	defaultPerIPRateLimitQuantity  = 100000
 	defaultPerIPRateLimitInterval  = 1 * time.Minute
 	defaultPerIPMaxConcurrent      = 50000
-	defaultMaxConcurrent           = 1000000
+	defaultMaxConcurrent           = maxConcurrentLimit
 	defaultDialFallbackDelay       = 300 * time.Millisecond
 	proxyActivityUpdatePeriod      = 1 * time.Second
 	defaultDNSResolverCacheMaxSize = 256
 	defaultDNSResolverCacheTTL     = 10 * time.Second
 
 	defaultTunnelUpstreamDialTimeout = 10 * time.Second
+
+	// maxConcurrentLimit is the internal maximum for each of the proxy's
+	// concurrent connection limits: MaxConcurrent, PerIPMaxConcurrent, and
+	// the limits on pre-header connections and TLS passthrough relays.
+	maxConcurrentLimit = 250000
+
+	// The limits on pre-header connections and TLS passthrough relays scale
+	// with the current max clients, and are no less than
+	// minUnauthenticatedConcurrent; see selectMaxUnauthenticatedConcurrent.
+	minUnauthenticatedConcurrent = 1000
 )
+
+// limits_test overrides the event counts period.
+var proxyEventCountsPeriod = 1 * time.Minute
 
 // ProxyTLSDialer is a callback that establishes the proxy-to-server TCP and
 // TLS connection. The dialer allows for integrating Psiphon features including
@@ -190,7 +207,11 @@ type ProxyConfig struct {
 	RelayBufferSize int `json:",omitempty"`
 
 	// PerIPRateLimitQuantity sets the connection rate per PerIPRateLimitInterval
-	// and the burst size, per IPv4 address or IPv6 /56.
+	// and the burst size, per IPv4 address or IPv6 /56. The rate limit applies
+	// to all connections, including those from peers that do not present the
+	// obfuscation key over TLS; see Proxy. A value of 0 disables the rate
+	// limit. When the host presents all peers with the same source address,
+	// the rate limit applies to all peers together.
 	PerIPRateLimitQuantity *int `json:",omitempty"`
 
 	// PerIPRateLimitInterval specifies the interval for PerIPRateLimitQuantity.
@@ -198,10 +219,15 @@ type ProxyConfig struct {
 	PerIPRateLimitInterval string `json:",omitempty"`
 
 	// PerIPMaxConcurrent limits concurrent connections per IPv4 address or
-	// IPv6 /56, shared by common and personal clients.
+	// IPv6 /56, shared by common and personal clients. A value above the
+	// internal maximum, maxConcurrentLimit, is clamped to that maximum.
 	PerIPMaxConcurrent *int `json:",omitempty"`
 
 	// MaxConcurrent limits concurrent common clients when ProxyLimits is nil.
+	// When not set, or above the internal maximum, maxConcurrentLimit, that
+	// maximum applies. MaxConcurrent also sets the limits on pre-header
+	// connections and TLS passthrough relays, which scale with it, up to
+	// maxConcurrentLimit.
 	MaxConcurrent *int `json:",omitempty"`
 
 	// LimitUpstreamBytesPerSecond limits each common client's upstream rate.
@@ -247,7 +273,10 @@ type ProxyConfig struct {
 	ProxyProtocolHeaderTargetDestinationAddresses map[string][]string `json:",omitempty"`
 
 	// ProxyLimits provides shared, dynamic proxy limits in both modes.
-	// Required when PersonalCompartmentID is set.
+	// Required when PersonalCompartmentID is set. The limits on pre-header
+	// connections and TLS passthrough relays scale with the current common
+	// plus personal max clients, up to maxConcurrentLimit. The ProxyLimits
+	// max clients values themselves are not clamped.
 	ProxyLimits *common.ProxyLimits `json:"-"`
 
 	// GetCurrentNetworkContext optionally supplies a context cancelled when the
@@ -391,6 +420,40 @@ type RegionActivitySnapshot struct {
 	ConnectedClients  int64 `json:"connectedClients"`
 }
 
+// ProxyEventCounts are counts of events. Rejected connections are reported
+// only in these counts. Pre-header failures and irregular connections are
+// also reported individually, in Connection and IrregularConnection events.
+// The counts are for the period since the previous ProxyEventCounts.
+type ProxyEventCounts struct {
+	ProxyID string
+
+	// RejectedPaused counts connections rejected in the paused state.
+	RejectedPaused int64
+
+	// RejectedRateLimited counts connections rejected by the per-IP rate
+	// limit.
+	RejectedRateLimited int64
+
+	// RejectedPreHeaderLimit counts connections rejected by the limit on
+	// concurrent pre-header connections.
+	RejectedPreHeaderLimit int64
+
+	// RejectedRelayLimit counts connections which were closed, in place of
+	// being relayed to the passthrough address, by the limit on concurrent
+	// TLS passthrough relays.
+	RejectedRelayLimit int64
+
+	// PreHeaderFailures counts accepted connections that failed before
+	// completing the light proxy header. This includes connections which
+	// were switched to TLS passthrough. Each is also reported, with its
+	// failure, in a Connection event.
+	PreHeaderFailures int64
+
+	// IrregularConnections counts IrregularConnection events, by
+	// irregularity.
+	IrregularConnections map[string]int64
+}
+
 // ProxyEventReceiver receives event callbacks from a light proxy, and handles
 // logging and stats shipping. ProxyEventReceiver callbacks should not block
 // on processing and instead should dispatch any work that is to be performed.
@@ -405,12 +468,21 @@ type ProxyEventReceiver interface {
 	Resumed()
 
 	// Accepted indicates that a new connection has been accepted. The outcome
-	// will be reported in a Connection event.
+	// will be reported in a Connection event. Accepted is not called for
+	// connections that are rejected in the paused state or by the per-IP rate
+	// limit or pre-header connection limit; these have no Connection event,
+	// and are reported in EventCounts.
 	Accepted()
 
-	// Rejected indicates that a connection was rejected in the paused state.
-	// There will be no Connection event.
-	Rejected()
+	// EventCounts periodically reports event counts. EventCounts is not
+	// called when there are no events to report. EventCounts is called
+	// serially, with a final call, when there are events to report, before
+	// Run returns. A TLS passthrough relay limit rejection which occurs
+	// after that final call is reported in a later Run.
+	//
+	// The ProxyEventReceiver may assume ownership of counts. The Proxy caller
+	// will not access it after passing it to EventCounts.
+	EventCounts(counts *ProxyEventCounts)
 
 	// Connection reports the outcome and statistics for a completed connection.
 	//
@@ -419,8 +491,15 @@ type ProxyEventReceiver interface {
 	Connection(stats *ConnectionStats)
 
 	// Activity is called serially, with a final update before Run returns.
+	//
+	// The ProxyEventReceiver may assume ownership of stats. The Proxy caller
+	// will not access it after passing it to Activity.
 	Activity(stats *ActivityStats)
 
+	// IrregularConnection reports a connection from a peer that did not
+	// present the obfuscation key or that replayed a previous connection.
+	// These events are also counted in EventCounts, for receivers that don't
+	// handle each event.
 	IrregularConnection(
 		proxyID string,
 		geoIPData common.GeoIPData,
@@ -437,8 +516,23 @@ type LookupGeoIP func(IP string) common.GeoIPData
 
 // Proxy is a lightweight proxy.
 //
-// Proxy does not limit TCP handshakes, pre-header connections or irregular
-// connection events from unauthenticated peers. Deployments should use
+// Proxy applies the following limits to connections from peers that are not
+// yet, or are never, authenticated by the light proxy header:
+//
+//   - The per-IP rate limit, which is applied before the TLS handshake and,
+//     for QUIC, on completion of the QUIC handshake, with a peer that has
+//     exceeded the limit refused before its handshake; see Run.
+//   - A limit on concurrent pre-header connections.
+//   - A limit on concurrent TLS passthrough relays. Relayed bytes are
+//     throttled at the client rate limits, when those are set; the common
+//     or personal rates are selected when the relay starts.
+//
+// The last two limits are derived from the max clients limits; see
+// maxUnauthenticatedConcurrent. Events for these connections are counted
+// and reported periodically; see ProxyEventCounts.
+//
+// Proxy does not limit TCP handshakes, which complete before Accept, or
+// IrregularConnection events. Deployments that can should also use
 // host-based ingress rate and connection limits, such as Psiphon server's
 // configureIptablesAcceptRateLimitChain.
 type Proxy struct {
@@ -482,6 +576,25 @@ type Proxy struct {
 	dnsCache    *lrucache.LRUCache[string, netTCPAddrs]
 
 	passthroughConns *common.Conns[net.Conn]
+
+	// preHeaderConnections and passthroughRelays are the current numbers
+	// of pre-header connections and TLS passthrough relays.
+	preHeaderConnections atomic.Int64
+	passthroughRelays    atomic.Int64
+
+	// minUnauthenticatedConcurrent is set in NewProxy and not changed
+	// afterwards. limits_test overrides it before Run.
+	minUnauthenticatedConcurrent int
+
+	// unauthenticatedLimit is the maxUnauthenticatedConcurrent result for
+	// unauthenticatedLimitMaxClients, when unauthenticatedLimit is not 0.
+	unauthenticatedLimitMutex      sync.Mutex
+	unauthenticatedLimitMaxClients int
+	unauthenticatedLimit           int
+
+	// eventCounts is nil when there are no events to report.
+	eventCountsMutex sync.Mutex
+	eventCounts      *ProxyEventCounts
 
 	connectionNumber atomic.Int64
 	paused           atomic.Bool
@@ -701,12 +814,12 @@ func NewProxy(
 
 	perIPMaxConcurrent := defaultPerIPMaxConcurrent
 	if config.PerIPMaxConcurrent != nil {
-		perIPMaxConcurrent = *config.PerIPMaxConcurrent
+		perIPMaxConcurrent = min(*config.PerIPMaxConcurrent, maxConcurrentLimit)
 	}
 
 	maxConcurrent := defaultMaxConcurrent
 	if config.MaxConcurrent != nil {
-		maxConcurrent = *config.MaxConcurrent
+		maxConcurrent = min(*config.MaxConcurrent, maxConcurrentLimit)
 	}
 
 	dialFallbackDelay := defaultDialFallbackDelay
@@ -904,6 +1017,8 @@ func NewProxy(
 		personalRegionActivity: make(map[string]*regionActivity),
 		commonRegionActivity:   make(map[string]*regionActivity),
 		passthroughConns:       common.NewConns[net.Conn](),
+
+		minUnauthenticatedConcurrent: minUnauthenticatedConcurrent,
 	}
 
 	if common.Contains(protocols, LIGHT_PROTOCOL_TLS) {
@@ -921,22 +1036,65 @@ func NewProxy(
 			tlsConfig.PassthroughDialer = proxy.dialer.Dial
 		}
 
-		// Track connections to the passthrough address so that they can be
-		// closed when the proxy stops.
+		// psiphon-tls calls PassthroughDialer once for each TLS passthrough
+		// relay it starts. Limit and throttle the relays, and track
+		// connections to the passthrough address so that they can be closed
+		// when the proxy stops.
 		passthroughDialer := tlsConfig.PassthroughDialer
 		tlsConfig.PassthroughDialer = func(
 			network, address string) (net.Conn, error) {
 
+			// At the relay limit, fail the dial, which causes psiphon-tls to
+			// close the client conn in place of starting a relay. A prober
+			// that opens enough relays to reach the limit can observe this.
+			//
+			// Future enhancement: at the limit, close the least recently
+			// active relay and start the new one, so that a new connection
+			// is always relayed. A prober that reaches the limit can observe
+			// that as well, as its earlier relays are closed.
+			if proxy.passthroughRelays.Add(1) >
+				int64(proxy.maxUnauthenticatedConcurrent()) {
+
+				proxy.passthroughRelays.Add(-1)
+				proxy.updateEventCounts(func(counts *ProxyEventCounts) {
+					counts.RejectedRelayLimit += 1
+				})
+				return nil, errors.TraceNew("passthrough relay limit exceeded")
+			}
+
 			conn, err := passthroughDialer(network, address)
 			if err != nil {
+				proxy.passthroughRelays.Add(-1)
 				return nil, errors.Trace(err)
 			}
-			conn = &passthroughConn{Conn: conn, conns: proxy.passthroughConns}
-			if !proxy.passthroughConns.Add(conn) {
-				conn.Close()
+
+			// All relayed bytes, in both directions, are read from or
+			// written to this conn. The relay is throttled with client rate
+			// limits, and does not use a client slot: with the common
+			// rates when common clients are enabled and otherwise with the
+			// personal rates.
+			throttledConn := common.NewThrottledConn(
+				conn, true, common.RateLimits{})
+			_, maxCommonClients, _, _, _ := proxy.proxyLimits.GetCommonLimits()
+			if maxCommonClients > 0 {
+				proxy.proxyLimits.RegisterCommonConn(throttledConn)
+			} else {
+				proxy.proxyLimits.RegisterPersonalConn(throttledConn)
+			}
+
+			relayConn := &passthroughConn{
+				Conn:  throttledConn,
+				conns: proxy.passthroughConns,
+				onClose: func() {
+					proxy.proxyLimits.UnregisterConn(throttledConn)
+					proxy.passthroughRelays.Add(-1)
+				},
+			}
+			if !proxy.passthroughConns.Add(relayConn) {
+				relayConn.Close()
 				return nil, errors.TraceNew("proxy stopped")
 			}
-			return conn, nil
+			return relayConn, nil
 		}
 
 		tlsConfig.PassthroughVerifyMessage = func(message []byte) bool {
@@ -948,8 +1106,8 @@ func NewProxy(
 
 		tlsConfig.PassthroughLogInvalidMessage = func(clientIP string) {
 			geoIPData := proxy.lookupGeoIP(clientIP)
-			proxy.eventReceiver.IrregularConnection(
-				proxy.ID, geoIPData, "invalid passthrough message")
+			proxy.irregularConnection(
+				geoIPData, "invalid passthrough message")
 		}
 
 		tlsConfig.PassthroughHistoryAddNew = func(
@@ -970,8 +1128,8 @@ func NewProxy(
 				// Future enhancement: log the fields in logFields, which
 				// provide some characterization of the potential prober.
 				geoIPData := proxy.lookupGeoIP(clientIP)
-				proxy.eventReceiver.IrregularConnection(
-					proxy.ID, geoIPData, "duplicate passthrough message")
+				proxy.irregularConnection(
+					geoIPData, "duplicate passthrough message")
 			}
 			return ok
 		}
@@ -1085,8 +1243,9 @@ func (proxy *Proxy) Resume() {
 
 // SetLimits sets new values for MaxConcurrent, LimitUpstreamBytesPerSecond,
 // and LimitDownstreamBytesPerSecond. If MaxConcurrent is nil or 0, a default
-// value is used. Active connections are not closed but are rethrottled.
-// Requires ProxyLimits to be nil.
+// value is used; a value above the internal maximum, maxConcurrentLimit, is
+// clamped to that maximum. Active connections are not closed but are
+// rethrottled. Requires ProxyLimits to be nil.
 func (proxy *Proxy) SetLimits(
 	maxConcurrent *int,
 	limitUpstreamBytesPerSecond int,
@@ -1104,7 +1263,7 @@ func (proxy *Proxy) SetLimits(
 
 	newMaxConcurrent := defaultMaxConcurrent
 	if maxConcurrent != nil && *maxConcurrent > 0 {
-		newMaxConcurrent = *maxConcurrent
+		newMaxConcurrent = min(*maxConcurrent, maxConcurrentLimit)
 	}
 
 	return errors.Trace(proxy.proxyLimits.SetCommonLimits(
@@ -1115,15 +1274,191 @@ func (proxy *Proxy) SetLimits(
 
 // passthroughConn is a conn that is, or may become, one end of a TLS
 // passthrough relay: the client conn or the connection to the passthrough
-// address. Close removes it from the proxy's passthroughConns.
+// address. Close removes it from the proxy's passthroughConns and, the first
+// time it is called, calls the optional onClose.
 type passthroughConn struct {
 	net.Conn
-	conns *common.Conns[net.Conn]
+	conns     *common.Conns[net.Conn]
+	onClose   func()
+	closeOnce sync.Once
 }
 
 func (conn *passthroughConn) Close() error {
 	conn.conns.Remove(conn)
+	if conn.onClose != nil {
+		conn.closeOnce.Do(conn.onClose)
+	}
 	return conn.Conn.Close()
+}
+
+// CloseWrite closes the write side of the underlying conn, when it supports
+// that operation. psiphon-tls calls CloseWrite on a relay's connection to
+// the passthrough address when the client closes its write side. The relay,
+// and its place within the relay limit, continues until Close.
+func (conn *passthroughConn) CloseWrite() error {
+	closeWriter, ok := conn.Conn.(interface{ CloseWrite() error })
+	if !ok {
+		return errors.TraceNew("CloseWrite is not supported")
+	}
+	return errors.Trace(closeWriter.CloseWrite())
+}
+
+// preHeaderConn is the pre-header state of one accepted connection, which
+// is counted in the proxy's preHeaderConnections until release is called.
+type preHeaderConn struct {
+	proxy    *Proxy
+	released atomic.Bool
+
+	// failed is set by handleConn, and read once handleConn returns, when
+	// the connection failed before completing the light proxy header.
+	failed bool
+}
+
+// release may be called more than once.
+func (conn *preHeaderConn) release() {
+	if !conn.released.Swap(true) {
+		conn.proxy.preHeaderConnections.Add(-1)
+	}
+}
+
+// maxUnauthenticatedConcurrent returns the limit which applies to each of
+// concurrent pre-header connections and concurrent TLS passthrough relays.
+// These connections are from peers that are not, or not yet, authenticated
+// by the light proxy header, and do not use client slots: otherwise, such
+// peers could use all of the client slots.
+//
+// The limit scales with the current max clients, common plus personal, so
+// that it follows the capacity the proxy is configured for; see
+// selectMaxUnauthenticatedConcurrent.
+func (proxy *Proxy) maxUnauthenticatedConcurrent() int {
+
+	// The max clients values may change, including on a reduced schedule,
+	// so they are read each time.
+	_, maxCommonClients, _, _, _ := proxy.proxyLimits.GetCommonLimits()
+	_, maxPersonalClients, _, _, _ := proxy.proxyLimits.GetPersonalLimits()
+
+	// ProxyLimits max clients values are not bounded. Clamp before adding
+	// to avoid overflow.
+	maxClients := min(max(maxCommonClients, 0), maxConcurrentLimit) +
+		min(max(maxPersonalClients, 0), maxConcurrentLimit)
+
+	// The limit is selected again only when max clients changes.
+	proxy.unauthenticatedLimitMutex.Lock()
+	defer proxy.unauthenticatedLimitMutex.Unlock()
+	if proxy.unauthenticatedLimit == 0 ||
+		proxy.unauthenticatedLimitMaxClients != maxClients {
+
+		proxy.unauthenticatedLimitMaxClients = maxClients
+		proxy.unauthenticatedLimit = selectMaxUnauthenticatedConcurrent(
+			proxy.config.ObfuscationKey,
+			maxClients,
+			proxy.minUnauthenticatedConcurrent)
+	}
+	return proxy.unauthenticatedLimit
+}
+
+// selectMaxUnauthenticatedConcurrent returns the limit on each of concurrent
+// pre-header connections and concurrent TLS passthrough relays. The limit is
+// a round value from a range that scales with maxClients, starting no lower
+// than minLimit and ending no higher than maxConcurrentLimit; obfuscationKey
+// determines which one, so that the limit is the same each time a proxy
+// runs and differs between proxies.
+func selectMaxUnauthenticatedConcurrent(
+	obfuscationKey string, maxClients int, minLimit int) int {
+
+	// The start of the range, as a multiple of max clients.
+	const minMultiple = 8
+
+	// max clients values are not bounded. Clamp before multiplying to avoid
+	// overflow.
+	maxClients = min(max(maxClients, 0), maxConcurrentLimit)
+
+	low := max(maxClients*minMultiple, minLimit, 1)
+	high := 2 * low
+	if high > maxConcurrentLimit {
+		high = maxConcurrentLimit
+		low = high / 2
+	}
+
+	var candidates []int
+	addCandidate := func(value int64) {
+		if value >= int64(low) && value <= int64(high) {
+			candidates = append(candidates, int(value))
+		}
+	}
+
+	// Decimal round values: 1, 1.2, 1.25, 1.5, 1.6, 1.8, 2, 2.5, 3, 4, 5, 6
+	// and 8 times a power of 10, where that is a whole number.
+	mantissas := []int64{
+		100, 120, 125, 150, 160, 180, 200, 250, 300, 400, 500, 600, 800}
+	for scale := int64(1); scale <= 100*int64(high); scale *= 10 {
+		for _, mantissa := range mantissas {
+			if (mantissa*scale)%100 == 0 {
+				addCandidate(mantissa * scale / 100)
+			}
+		}
+	}
+
+	// Binary round values: powers of 2, and 1.5 times a power of 2.
+	for power := int64(1); power <= int64(high); power *= 2 {
+		addCandidate(power)
+		if power >= 2 {
+			addCandidate(power + power/2)
+		}
+	}
+
+	// The range always includes a power of 2.
+	slices.Sort(candidates)
+	candidates = slices.Compact(candidates)
+
+	// Select with a value derived from the obfuscation key, using a
+	// distinct label so that it is independent of other uses of the key.
+	mac := hmac.New(sha256.New, []byte(obfuscationKey))
+	mac.Write([]byte("light-proxy-max-unauthenticated-concurrent"))
+	selector := binary.BigEndian.Uint64(mac.Sum(nil))
+
+	return candidates[selector%uint64(len(candidates))]
+}
+
+// updateEventCounts updates the event counts to be reported in the next
+// EventCounts callback.
+func (proxy *Proxy) updateEventCounts(update func(counts *ProxyEventCounts)) {
+	proxy.eventCountsMutex.Lock()
+	defer proxy.eventCountsMutex.Unlock()
+	if proxy.eventCounts == nil {
+		proxy.eventCounts = &ProxyEventCounts{ProxyID: proxy.ID}
+	}
+	update(proxy.eventCounts)
+}
+
+// emitEventCounts reports and resets the event counts, when there are any.
+// Calls must be serialized.
+func (proxy *Proxy) emitEventCounts() {
+	proxy.eventCountsMutex.Lock()
+	counts := proxy.eventCounts
+	proxy.eventCounts = nil
+	proxy.eventCountsMutex.Unlock()
+	if counts == nil {
+		return
+	}
+
+	// The event receiver assumes ownership of counts; do not access after
+	// this point.
+	proxy.eventReceiver.EventCounts(counts)
+}
+
+// irregularConnection reports an irregular connection, which is both
+// counted and reported individually; see ProxyEventReceiver.
+func (proxy *Proxy) irregularConnection(
+	geoIPData common.GeoIPData, irregularity string) {
+
+	proxy.updateEventCounts(func(counts *ProxyEventCounts) {
+		if counts.IrregularConnections == nil {
+			counts.IrregularConnections = make(map[string]int64)
+		}
+		counts.IrregularConnections[irregularity] += 1
+	})
+	proxy.eventReceiver.IrregularConnection(proxy.ID, geoIPData, irregularity)
 }
 
 // Run runs the proxy until the specified context is done.
@@ -1190,8 +1525,7 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 						for inner := std_errors.Unwrap(err); inner != nil; inner = std_errors.Unwrap(err) {
 							err = inner
 						}
-						proxy.eventReceiver.IrregularConnection(
-							proxy.ID,
+						proxy.irregularConnection(
 							proxy.lookupGeoIP(peerAddress),
 							err.Error())
 					},
@@ -1204,7 +1538,15 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 					&proxy.tlsConfig.Certificates[0],
 					false,
 					false,
-					false)
+					false,
+					// Limitation: the common/quic peer and handshake limits
+					// are fixed values sized for servers and are not adjusted
+					// for this proxy's host.
+					//
+					// TODO: make these limits configurable per Listener.
+					func(ip netip.Addr, action quic.RateLimitAction) bool {
+						return proxy.rateLimit(ip.String(), action)
+					})
 			}
 		}
 		if err != nil {
@@ -1249,11 +1591,28 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 		}()
 	}
 
+	waitGroup.Add(1)
+	go func() {
+		defer waitGroup.Done()
+		ticker := time.NewTicker(proxyEventCountsPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				proxy.emitEventCounts()
+			case <-runCtx.Done():
+				return
+			}
+		}
+	}()
+
 	for _, listener := range listeners {
 		listener := listener
+		ingressProtocol := proxy.listenAddresses[listener.addressIndex].Protocol
 		waitGroup.Add(1)
 		go func() {
 			defer waitGroup.Done()
+			var acceptDelay time.Duration
 			for {
 				conn, err := listener.Accept()
 				if err != nil {
@@ -1265,12 +1624,32 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 					if std_errors.As(err, &netErr) && netErr.Temporary() {
 						proxy.eventReceiver.WarningLog(
 							proxy.ID, errors.Trace(err).Error())
+
+						// A temporary error, such as no available file
+						// descriptors, may persist, with Accept failing
+						// again at once. Delay before the next Accept,
+						// from 5ms and doubling up to 1s, as net/http
+						// does. This also limits the warning logs.
+						acceptDelay = min(
+							max(2*acceptDelay, 5*time.Millisecond),
+							1*time.Second)
+						select {
+						case <-time.After(acceptDelay):
+						case <-runCtx.Done():
+						}
 						continue
 					}
 					listenerErrors <- errors.Trace(err)
 					cancelRun()
 					break
 				}
+				acceptDelay = 0
+				// The following checks are made in the same goroutine as
+				// Accept, and each one that rejects a connection closes it
+				// in the same way. Rejected connections are counted, and
+				// have no Accepted or Connection event; see
+				// ProxyEventCounts.
+
 				if proxy.paused.Load() {
 
 					// Limitation: QUIC Accept returns after its handshake, so a
@@ -1287,13 +1666,64 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 					// anticipation of resume.
 
 					conn.Close()
-					proxy.eventReceiver.Rejected() // Blocks accept loop
+					proxy.updateEventCounts(func(counts *ProxyEventCounts) {
+						counts.RejectedPaused += 1
+					})
 					continue
+				}
+
+				// Limit concurrent pre-header connections. For TLS, this
+				// is checked before the rate limit so that a connection
+				// rejected here is not counted against its IP's rate
+				// limit. A QUIC connection has already been counted
+				// against the rate limit, as described below.
+				preHeader := &preHeaderConn{proxy: proxy}
+				if proxy.preHeaderConnections.Add(1) >
+					int64(proxy.maxUnauthenticatedConcurrent()) {
+
+					preHeader.release()
+					conn.Close()
+					proxy.updateEventCounts(func(counts *ProxyEventCounts) {
+						counts.RejectedPreHeaderLimit += 1
+					})
+					continue
+				}
+
+				// For TLS, the per-IP rate limit is applied here, after
+				// Accept and before the TLS handshake. This is a
+				// compromise: the TCP handshake has already completed, and
+				// the connection can only be closed. Hosts that can rate
+				// limit before the TCP handshake completes, such as with
+				// iptables, should still do so.
+				//
+				// The rate limit applies to any peer, including one that
+				// does not present the obfuscation key. Rejected
+				// connections are counted, without the client
+				// characteristics, such as sponsor ID, that are known only
+				// after the header.
+				//
+				// For QUIC, the rate limit is not applied here. Accept
+				// returns a connection whose QUIC handshake is complete,
+				// and the limit has already been applied to it, at the end
+				// of that handshake and before the checks above; see
+				// quic.Listen. Applying the limit again would count each
+				// QUIC connection twice.
+				//
+				// TODO: every proxy applies the same per-IP rate limit
+				// values. Should the values vary between proxies?
+				if ingressProtocol == LIGHT_PROTOCOL_TLS {
+					limitIP, ok := getRateLimitIP(conn.RemoteAddr())
+					if ok && !proxy.rateLimit(limitIP, quic.RateLimitCount) {
+						preHeader.release()
+						conn.Close()
+						continue
+					}
 				}
 
 				handlersMutex.Lock()
 				if handlersStopping {
 					handlersMutex.Unlock()
+					preHeader.release()
 					conn.Close()
 					continue
 				}
@@ -1313,12 +1743,25 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 					if cancel != nil {
 						defer cancel()
 					}
+					defer preHeader.release()
 					proxy.eventReceiver.Accepted()
 					err := proxy.handleConn(
-						connCtx, conn, listener.addressIndex)
+						connCtx, conn, listener.addressIndex, preHeader)
 					if err != nil && connCtx.Err() == nil {
-						proxy.eventReceiver.WarningLog(
-							proxy.ID, errors.Trace(err).Error())
+						if preHeader.failed {
+
+							// Pre-header failures, which any peer can
+							// cause, are counted and not logged. Each
+							// one is also reported, with its failure, in
+							// a Connection event.
+							proxy.updateEventCounts(
+								func(counts *ProxyEventCounts) {
+									counts.PreHeaderFailures += 1
+								})
+						} else {
+							proxy.eventReceiver.WarningLog(
+								proxy.ID, errors.Trace(err).Error())
+						}
 					}
 				}(conn)
 			}
@@ -1348,6 +1791,10 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 		proxy.emitActivity()
 	}
 
+	// Report any remaining event counts, after the event counts worker
+	// stops.
+	proxy.emitEventCounts()
+
 	select {
 	case err := <-listenerErrors:
 		return errors.Trace(err)
@@ -1359,7 +1806,8 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 func (proxy *Proxy) handleConn(
 	ctx context.Context,
 	conn net.Conn,
-	addressIndex int) (retErr error) {
+	addressIndex int,
+	preHeader *preHeaderConn) (retErr error) {
 
 	var activity *regionActivity
 	connected := false
@@ -1424,6 +1872,8 @@ func (proxy *Proxy) handleConn(
 	// Connection stats are emitted on connection end, including for any
 	// failures after this point.
 	defer func() {
+
+		preHeader.failed = retErr != nil && completedLightHeader.IsZero()
 
 		var clientPlatform, clientBuildRev string
 		var deviceRegion, sessionID, networkType, tlsProfile, quicVersion string
@@ -1689,6 +2139,10 @@ func (proxy *Proxy) handleConn(
 
 	completedLightHeader = time.Now().UTC()
 
+	// The connection no longer counts as a pre-header connection. The client
+	// limits that follow now apply to it.
+	preHeader.release()
+
 	// Replace the pre-header deadline with the inactivity timeout for an
 	// authentic client.
 	err = activityConn.SetInactivityTimeout(proxy.inactivityTimeout)
@@ -1696,22 +2150,19 @@ func (proxy *Proxy) handleConn(
 		return errors.Trace(err)
 	}
 
-	// Apply limits after reading the header so that ConnectionStats.Failure
-	// will be accompanied by client characteristics such as sponsor ID. A
-	// later enforcement also means the client is authenticated as having the
-	// obfuscation key, and a prober behind shared NAT can't consume or
-	// observe limits.
+	// Apply the client limits after reading the header so that
+	// ConnectionStats.Failure will be accompanied by client characteristics
+	// such as sponsor ID. A later enforcement also means the client is
+	// authenticated as having the obfuscation key, and a prober behind shared
+	// NAT can't consume or observe these limits.
+	//
+	// The per-IP rate limit is not applied here. It is applied earlier: for
+	// TLS, before the TLS handshake; for QUIC, within quic.Listen, before
+	// the paused and pre-header connection limit checks; see Run.
 	//
 	// Limitation: per-IP limits are shared by common and personal clients.
-	//
-	// TCP handshakes and pre-header connections are outside these limits.
-	// See Proxy.
 
 	limitIP := common.GetRateLimitIP(clientIP)
-	err = proxy.applyRateLimit(limitIP)
-	if err != nil {
-		return errors.Trace(err)
-	}
 
 	// Check light-local per-IP capacity before acquiring shared capacity, so
 	// a connection rejected by the local cap does not temporarily consume a
@@ -2453,31 +2904,74 @@ func (proxy *Proxy) acquireProxyLimit(isPersonal bool) (common.ProxyLimitRelease
 	return release, nil
 }
 
-func (proxy *Proxy) applyRateLimit(limitIP string) error {
+// getRateLimitIP returns the rate limit IP for a peer address, and false
+// when the address cannot be parsed.
+func getRateLimitIP(addr net.Addr) (string, bool) {
+	clientIP, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return "", false
+	}
+	// Remove any IPv6 zone, which net.ParseIP does not accept.
+	clientIP, _, _ = strings.Cut(clientIP, "%")
+	return common.GetRateLimitIP(clientIP), true
+}
+
+// rateLimit applies the per-IP rate limit, and returns false when limitIP
+// has exceeded its limit. See quic.RateLimitAction. For RateLimitCount, the
+// call counts one connection against the limit. Otherwise, the limit is only
+// checked, and no rate limiter is added for limitIP, which may be an
+// unverified IP. A false result for RateLimitCount or RateLimitRefuse is
+// counted as a rejected connection.
+//
+// rateLimit is called for each TLS connection, in Run, and is the quic.Listen
+// rate limit callback.
+func (proxy *Proxy) rateLimit(
+	limitIP string, action quic.RateLimitAction) bool {
+
+	consume := action == quic.RateLimitCount
 
 	if proxy.rateLimitQuantity <= 0 || proxy.rateLimitInterval <= 0 {
-		return nil
+		return true
 	}
+
+	// The rate limiter is stored for two intervals and its expiry is renewed,
+	// with a cache write, only once less than one interval remains, so that
+	// it is retained, with its state, until limitIP has been idle for at
+	// least one interval, by when its burst is restored, without a cache
+	// write for every connection.
 
 	proxy.limitsMutex.Lock()
-	defer proxy.limitsMutex.Unlock()
-
-	var rateLimiter *rate.Limiter
-
-	entry, ok := proxy.rateLimiters.Get(limitIP)
-	if ok {
-		rateLimiter = entry
-	} else {
+	rateLimiter, expiration, ok :=
+		proxy.rateLimiters.GetWithExpiration(limitIP)
+	if !ok {
+		if !consume {
+			proxy.limitsMutex.Unlock()
+			return true
+		}
 		limit := float64(proxy.rateLimitQuantity) / proxy.rateLimitInterval.Seconds()
 		rateLimiter = rate.NewLimiter(rate.Limit(limit), proxy.rateLimitQuantity)
-		proxy.rateLimiters.Set(limitIP, rateLimiter, proxy.rateLimitInterval)
+		proxy.rateLimiters.Set(
+			limitIP, rateLimiter, 2*proxy.rateLimitInterval)
+	}
+	var allowed bool
+	if consume {
+		allowed = rateLimiter.Allow()
+		if ok && time.Until(expiration) < proxy.rateLimitInterval {
+			proxy.rateLimiters.Set(
+				limitIP, rateLimiter, 2*proxy.rateLimitInterval)
+		}
+	} else {
+		allowed = rateLimiter.Tokens() >= 1
+	}
+	proxy.limitsMutex.Unlock()
+
+	if !allowed && action != quic.RateLimitCheck {
+		proxy.updateEventCounts(func(counts *ProxyEventCounts) {
+			counts.RejectedRateLimited += 1
+		})
 	}
 
-	if !rateLimiter.Allow() {
-		return errors.Trace(std_errors.New("rate limit exceeded"))
-	}
-
-	return nil
+	return allowed
 }
 
 func (proxy *Proxy) takePerIPMaxConcurrent(limitIP string) error {

@@ -30,6 +30,7 @@ import (
 	std_errors "errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"runtime"
@@ -675,7 +676,8 @@ func runTestLightProxyTunnel() error {
 			&tunnelCert,
 			false,
 			false,
-			false)
+			false,
+			nil)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -3566,6 +3568,8 @@ type testProxyEventReceiver struct {
 	activityRegionSeen               chan struct{}
 	activityRegionSeenOnce           sync.Once
 	connectionStats                  chan *ConnectionStats
+	eventCounts                      ProxyEventCounts
+	eventCountsCalls                 int
 }
 
 func newTestProxyEventReceiver(
@@ -3606,8 +3610,32 @@ func (r *testProxyEventReceiver) Accepted() {
 	fmt.Printf("[Accepted]\n")
 }
 
-func (r *testProxyEventReceiver) Rejected() {
-	fmt.Printf("[Rejected]\n")
+func (r *testProxyEventReceiver) EventCounts(counts *ProxyEventCounts) {
+	fmt.Printf("[EventCounts] %+v\n", *counts)
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.eventCounts.RejectedPaused += counts.RejectedPaused
+	r.eventCounts.RejectedRateLimited += counts.RejectedRateLimited
+	r.eventCounts.RejectedPreHeaderLimit += counts.RejectedPreHeaderLimit
+	r.eventCounts.RejectedRelayLimit += counts.RejectedRelayLimit
+	r.eventCounts.PreHeaderFailures += counts.PreHeaderFailures
+	if r.eventCounts.IrregularConnections == nil {
+		r.eventCounts.IrregularConnections = make(map[string]int64)
+	}
+	for irregularity, count := range counts.IrregularConnections {
+		r.eventCounts.IrregularConnections[irregularity] += count
+	}
+	r.eventCountsCalls += 1
+}
+
+// getEventCounts returns the totals of all EventCounts callbacks, and the
+// number of callbacks.
+func (r *testProxyEventReceiver) getEventCounts() (ProxyEventCounts, int) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	counts := r.eventCounts
+	counts.IrregularConnections = maps.Clone(r.eventCounts.IrregularConnections)
+	return counts, r.eventCountsCalls
 }
 
 func (r *testProxyEventReceiver) Activity(stats *ActivityStats) {
