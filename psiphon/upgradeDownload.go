@@ -68,6 +68,17 @@ func DownloadUpgrade(
 	// Note: this downloader doesn't use ETags since many client binaries, with
 	// different embedded values, exist for a single version.
 
+	// The handshake version is used in the download filename and must be an
+	// integer.
+
+	if handshakeVersion != "" {
+		_, err := strconv.Atoi(handshakeVersion)
+		if err != nil {
+			NoticeWarning("failed to download upgrade: invalid handshake version")
+			return nil
+		}
+	}
+
 	// Check if complete file already downloaded
 
 	if _, err := os.Stat(config.GetUpgradeDownloadFilename()); err == nil {

@@ -484,3 +484,53 @@ func TestTrafficRulesFilters(t *testing.T) {
 		})
 	}
 }
+
+func TestTrafficRulesMeekRateLimiterMaxEntries(t *testing.T) {
+
+	testCases := []struct {
+		description        string
+		trafficRulesJSON   string
+		expectedMaxEntries int
+	}{
+		{
+			"configured",
+			`{"DefaultRules" : {}, "MeekRateLimiterMaxEntries" : 1000}`,
+			1000,
+		},
+		{
+			"default",
+			`{"DefaultRules" : {}}`,
+			DEFAULT_MEEK_RATE_LIMITER_MAX_ENTRIES,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.description, func(t *testing.T) {
+
+			file, err := ioutil.TempFile("", "trafficRules.config")
+			if err != nil {
+				t.Fatalf("TempFile create failed: %s", err)
+			}
+			_, err = file.Write([]byte(testCase.trafficRulesJSON))
+			if err != nil {
+				t.Fatalf("TempFile write failed: %s", err)
+			}
+			file.Close()
+			configFileName := file.Name()
+			defer os.Remove(configFileName)
+
+			trafficRules, err := NewTrafficRulesSet(configFileName)
+			if err != nil {
+				t.Fatalf("NewTrafficRulesSet failed: %s", err)
+			}
+
+			_, _, _, _, _, _, _, _, maxEntries :=
+				trafficRules.GetMeekRateLimiterConfig()
+
+			if maxEntries != testCase.expectedMaxEntries {
+				t.Errorf("unexpected max entries: %d != %d",
+					maxEntries, testCase.expectedMaxEntries)
+			}
+		})
+	}
+}

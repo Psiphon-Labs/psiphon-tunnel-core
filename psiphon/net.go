@@ -779,6 +779,9 @@ func MakeDownloadHTTPClient(
 	return httpClient, tunneled, getParams, nil
 }
 
+// maxResumeDownloadSize limits the size of a download. See also
+// maxAuthenticatedDataPackageDecompressedSize in
+// psiphon/common/authPackage.go.
 const maxResumeDownloadSize = 1 << 30
 
 // ResumeDownload is a reusable helper that downloads requestUrl via the

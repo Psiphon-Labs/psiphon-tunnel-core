@@ -37,6 +37,19 @@ import (
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
 )
 
+const (
+
+	// maxAuthenticatedDataPackageDecompressedSize limits the work done to
+	// decompress a package before its signature is checked. It matches
+	// maxResumeDownloadSize in psiphon/net.go.
+	maxAuthenticatedDataPackageDecompressedSize = 1 << 30
+
+	// maxAuthenticatedDataPackageInMemoryItemSize limits each key, and the
+	// "signingPublicKeyDigest" and "signature" values, which are held in
+	// memory. The "data" value is streamed.
+	maxAuthenticatedDataPackageInMemoryItemSize = 16384
+)
+
 // AuthenticatedDataPackage is a JSON record containing some Psiphon data
 // payload, such as list of Psiphon server entries. As it may be downloaded
 // from various sources, it is digitally signed so that the data may be
@@ -121,6 +134,10 @@ func WriteAuthenticatedDataPackage(
 // signed with the given key.
 //
 // Set isCompressed to false to read packages that are not compressed.
+//
+// Limitation: the whole package is decompressed and loaded into memory, with
+// no size limit, before its signature is checked. Use
+// NewAuthenticatedDataPackageReader for downloaded packages.
 func ReadAuthenticatedDataPackage(
 	dataPackage []byte, isCompressed bool, signingPublicKey string) (string, error) {
 
@@ -181,8 +198,23 @@ func ReadAuthenticatedDataPackage(
 // the entire data into memory. It streams the package while verifying, and
 // returns an io.Reader that the caller may use to stream the authenticated
 // data payload.
+//
+// Reading fails when the decompressed package exceeds
+// maxAuthenticatedDataPackageDecompressedSize.
 func NewAuthenticatedDataPackageReader(
 	dataPackage io.ReadSeeker, signingPublicKey string) (io.Reader, error) {
+
+	payload, err := newAuthenticatedDataPackageReader(
+		dataPackage,
+		signingPublicKey,
+		maxAuthenticatedDataPackageDecompressedSize)
+	return payload, errors.Trace(err)
+}
+
+func newAuthenticatedDataPackageReader(
+	dataPackage io.ReadSeeker,
+	signingPublicKey string,
+	maxDecompressedSize int64) (io.Reader, error) {
 
 	// The file is streamed in 2 passes. The first pass verifies the package
 	// signature. No payload data should be accepted/processed until the signature
@@ -219,9 +251,13 @@ func NewAuthenticatedDataPackageReader(
 		seenKeys := make(map[string]bool, 3)
 
 		jsonReadBase64Value := func(value io.Reader) ([]byte, error) {
-			base64Value, err := ioutil.ReadAll(value)
+			base64Value, err := ioutil.ReadAll(io.LimitReader(
+				value, maxAuthenticatedDataPackageInMemoryItemSize+1))
 			if err != nil {
 				return nil, errors.Trace(err)
+			}
+			if len(base64Value) > maxAuthenticatedDataPackageInMemoryItemSize {
+				return nil, errors.TraceNew("value too long")
 			}
 			decodedValue, err := base64.StdEncoding.DecodeString(string(base64Value))
 			if err != nil {
@@ -272,13 +308,20 @@ func NewAuthenticatedDataPackageReader(
 				return true, nil
 			}
 
-			return false, errors.Tracef("unexpected key '%s'", key)
+			return false, errors.TraceNew("unexpected key")
 		}
 
 		// Using a buffered reader to consume zlib output in batches
 		// yields a significant speed up in the BenchmarkAuthenticatedPackage.
+		//
+		// The decompressed size is limited in each pass. In the second
+		// pass, the limit also applies to reads from the returned payload
+		// reader.
 		jsonStreamer := &limitedJSONStreamer{
-			reader:  bufio.NewReader(decompressor),
+			reader: bufio.NewReader(&maxSizeReader{
+				reader:    decompressor,
+				remaining: maxDecompressedSize,
+			}),
 			handler: jsonHandler,
 		}
 
@@ -330,6 +373,22 @@ func NewAuthenticatedDataPackageReader(
 	}
 
 	return payload, nil
+}
+
+// maxSizeReader fails once more than its initial remaining number of bytes
+// has been read from reader.
+type maxSizeReader struct {
+	reader    io.Reader
+	remaining int64
+}
+
+func (r *maxSizeReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.remaining -= int64(n)
+	if r.remaining < 0 {
+		return 0, errors.TraceNew("maximum decompressed size exceeded")
+	}
+	return n, err
 }
 
 // limitedJSONStreamer is a streaming JSON parser that supports just the
@@ -408,6 +467,9 @@ func (streamer *limitedJSONStreamer) Stream() error {
 				} else if b == '"' {
 					state = stateJSONSeekingColon
 				} else {
+					if keyBuffer.Len() >= maxAuthenticatedDataPackageInMemoryItemSize {
+						return errors.TraceNew("key too long")
+					}
 					keyBuffer.WriteByte(b)
 				}
 

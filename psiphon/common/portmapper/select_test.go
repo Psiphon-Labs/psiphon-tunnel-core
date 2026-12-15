@@ -197,11 +197,13 @@ func TestSelectBestService(t *testing.T) {
 			// Ensure that we're using the HTTP client that talks to our test IGD server
 			ctx := context.Background()
 			ctx = upnpHTTPClientKey.WithValue(ctx, c.upnpHTTPClientLocked())
+			gw, _, _ := testIPAndGateway()
+			ctx = upnpGatewayKey.WithValue(ctx, gw)
 
 			loc := mustParseURL(igd.ts.URL)
 			rootDev := mustParseRootDev(t, rootDesc, loc)
 
-			svc, err := selectBestService(ctx, t.Logf, rootDev, loc)
+			svc, _, err := selectBestService(ctx, t.Logf, rootDev, loc)
 			if err != nil {
 				t.Fatal(err)
 			}

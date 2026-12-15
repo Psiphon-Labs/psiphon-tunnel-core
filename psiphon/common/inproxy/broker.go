@@ -1133,6 +1133,7 @@ func (b *Broker) handleClientOffer(
 	var matchMetrics *MatchMetrics
 	var timedOut bool
 	var limitedErr error
+	var serverSessionReused bool
 
 	// Always log the outcome.
 	defer func() {
@@ -1158,6 +1159,7 @@ func (b *Broker) handleClientOffer(
 			logFields["proxy_port_mapping_types"] = proxyMatchAnnouncement.Properties.PortMappingTypes
 			logFields["preferred_nat_match"] =
 				clientMatchOffer.Properties.IsPreferredNATMatch(&proxyMatchAnnouncement.Properties)
+			logFields["server_session_reused"] = serverSessionReused
 
 			// TODO: also log proxy ice_candidate_types and has_IPv4/6; for the
 			// client, these values are added by ValidateAndGetLogFields.
@@ -1188,7 +1190,8 @@ func (b *Broker) handleClientOffer(
 	// avoid submitting invalid candidates (see comment in
 	// processSDPAddresses), so all invalid candidates are removed and the
 	// remaining SDP is used. Filtered candidate information is logged in
-	// logFields.
+	// logFields. The related addresses of the remaining candidates are
+	// replaced.
 	//
 	// In personal pairing mode, RFC 1918/4193 private IP addresses are
 	// permitted in exchanged SDPs and not filtered out.
@@ -1428,7 +1431,7 @@ func (b *Broker) handleClientOffer(
 	// As a future enhancement, consider adding a _tunneled_ client relay
 	// of a server response acknowledging the broker report.
 
-	relayPacket, err := b.initiateRelayedServerReport(
+	relayPacket, isSessionReused, err := b.initiateRelayedServerReport(
 		serverParams,
 		proxyAnswer.ConnectionID,
 		&BrokerServerReport{
@@ -1452,6 +1455,7 @@ func (b *Broker) handleClientOffer(
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	serverSessionReused = isSessionReused
 
 	// Select the protocol version. The matcher has already checked
 	// negotiateProtocolVersion, so failure is not expected.
@@ -1544,7 +1548,8 @@ func (b *Broker) handleProxyAnswer(
 	// avoid submitting invalid candidates (see comment in
 	// processSDPAddresses), so all invalid candidates are removed and the
 	// remaining SDP is used. Filtered candidate information is logged in
-	// logFields.
+	// logFields. The related addresses of the remaining candidates are
+	// replaced.
 	//
 	// In personal pairing mode, RFC 1918/4193 private IP addresses are
 	// permitted in exchanged SDPs and not filtered out.
@@ -1755,6 +1760,7 @@ func (b *Broker) handleClientRelayedPacket(
 	var logFields common.LogFields
 	var relayedPacketRequest *ClientRelayedPacketRequest
 	var serverID string
+	var serverSessionReset bool
 
 	// Always log the outcome.
 	defer func() {
@@ -1769,6 +1775,9 @@ func (b *Broker) handleClientRelayedPacket(
 		}
 		if serverID != "" {
 			logFields["destination_server_id"] = serverID
+		}
+		if serverSessionReset {
+			logFields["server_session_reset"] = true
 		}
 		if retErr != nil {
 			logFields["error"] = retErr.Error()
@@ -1817,8 +1826,9 @@ func (b *Broker) handleClientRelayedPacket(
 	// The non-waiting session establishment mode is used for broker/server
 	// sessions: if multiple clients concurrently try to relay new sessions,
 	// all establishments will happen in parallel without forcing any clients
-	// to wait for one client to lead the establishment. The last established
-	// session will be retained for reuse.
+	// to wait for one client to lead the establishment. The first
+	// established session is retained for reuse; see
+	// initiateRelayedServerReport.
 	//
 	// If there is an error, the relayed packet is invalid. Drop the packet
 	// and return an error to be logged. Do _not_ reset the session,
@@ -1827,8 +1837,14 @@ func (b *Broker) handleClientRelayedPacket(
 
 	// Next is given a nil ctx since we're not waiting for any other client to
 	// establish the session.
+	//
+	// Note: DidResetSession is called after Next returns. With concurrent
+	// requests for the same connection ID, it may return the value set by
+	// another request's call to Next. This affects only the logged
+	// server_session_reset value.
 	out, _, err := pendingServerReport.roundTrip.Next(
 		nil, relayedPacketRequest.PacketFromServer)
+	serverSessionReset = pendingServerReport.roundTrip.DidResetSession()
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -1988,18 +2004,31 @@ type pendingServerReport struct {
 func (b *Broker) initiateRelayedServerReport(
 	serverParams *serverParams,
 	connectionID ID,
-	serverReport *BrokerServerReport) ([]byte, error) {
+	serverReport *BrokerServerReport) ([]byte, bool, error) {
 
 	reportPayload, err := MarshalBrokerServerReport(serverReport)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, false, errors.Trace(err)
 	}
 
 	// Force a new, concurrent session establishment with the server even if
 	// another handshake is already in progess, relayed by some other client.
 	// This ensures clients don't block waiting for other client relays
-	// through other tunnels. The last established session will be retained
-	// for reuse.
+	// through other tunnels.
+	//
+	// The BrokerServerReport is a one-way message, so the session is set as
+	// ready to share when the broker's side of the handshake completes. The
+	// first established session is retained for reuse, and is replaced only
+	// when it is not ready to share, or when the server's root obfuscation
+	// secret differs. See InitiatorRoundTrip.SetShareSessionOptimistically.
+	//
+	// TODO: obfuscate broker/server session packets with a secret that
+	// relaying clients do not have. With a shared session, the session ID
+	// and nonce in each relayed packet are visible to the relaying client,
+	// which has the server's root obfuscation secret from its server entry.
+	// The nonce increases with each report sent using the session, so a
+	// client can observe the number of reports this broker sends to the
+	// server.
 
 	waitToShareSession := false
 
@@ -2009,12 +2038,16 @@ func (b *Broker) initiateRelayedServerReport(
 		waitToShareSession,
 		reportPayload)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, false, errors.Trace(err)
 	}
 
-	relayPacket, _, err := roundTrip.Next(nil, nil)
+	roundTrip.SetShareSessionOptimistically()
+
+	// When the first packet is the request, an existing session is reused
+	// and there is no handshake.
+	relayPacket, isSessionReused, err := roundTrip.Next(nil, nil)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, false, errors.Trace(err)
 	}
 
 	strConnectionID := string(connectionID[:])
@@ -2028,7 +2061,7 @@ func (b *Broker) initiateRelayedServerReport(
 		},
 		time.Duration(b.pendingServerReportsTTL.Load()))
 
-	return relayPacket, nil
+	return relayPacket, isSessionReused, nil
 }
 
 type serverParams struct {

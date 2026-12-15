@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -909,6 +910,710 @@ func TestSessionUnexpectedStateError(t *testing.T) {
 				t.Fatalf("session mutex not released")
 			}
 			s.mutex.Unlock()
+		})
+	}
+}
+
+// TestSessionConcurrentPacketsForUnknownSession checks that when packets for
+// the same session arrive concurrently at a responder that has no session
+// with that ID, every round trip receives a reset session token and then
+// establishes a new session.
+//
+// Note: the packets are handled in parallel only when GOMAXPROCS is at least
+// 2. With a single CPU, each HandlePacket call completes before the next
+// starts, and this test passes without exercising the concurrent case.
+func TestSessionConcurrentPacketsForUnknownSession(t *testing.T) {
+
+	responderPrivateKey, err := GenerateSessionPrivateKey()
+	if err != nil {
+		t.Fatalf("GenerateSessionPrivateKey failed: %v", err)
+	}
+	responderPublicKey, err := responderPrivateKey.GetPublicKey()
+	if err != nil {
+		t.Fatalf("GetPublicKey failed: %v", err)
+	}
+	responderRootObfuscationSecret, err := GenerateRootObfuscationSecret()
+	if err != nil {
+		t.Fatalf("GenerateRootObfuscationSecret failed: %v", err)
+	}
+	initiatorPrivateKey, err := GenerateSessionPrivateKey()
+	if err != nil {
+		t.Fatalf("GenerateSessionPrivateKey failed: %v", err)
+	}
+	initiatorPublicKey, err := initiatorPrivateKey.GetPublicKey()
+	if err != nil {
+		t.Fatalf("GetPublicKey failed: %v", err)
+	}
+
+	newResponderSessions := func(
+		t *testing.T, knownInitiators bool) *ResponderSessions {
+
+		var responderSessions *ResponderSessions
+		var err error
+		if knownInitiators {
+			responderSessions, err = NewResponderSessionsForKnownInitiators(
+				responderPrivateKey,
+				responderRootObfuscationSecret,
+				[]SessionPublicKey{initiatorPublicKey},
+				-1)
+		} else {
+			responderSessions, err = NewResponderSessions(
+				responderPrivateKey,
+				responderRootObfuscationSecret,
+				-1)
+		}
+		if err != nil {
+			t.Fatalf("new responder sessions failed: %v", err)
+		}
+		return responderSessions
+	}
+
+	handleRequest := func(ID, []byte) ([]byte, error) {
+		return nil, nil
+	}
+
+	newRoundTrip := func(
+		t *testing.T,
+		initiatorSessions *InitiatorSessions) *InitiatorRoundTrip {
+
+		roundTrip, err := initiatorSessions.NewRoundTrip(
+			responderPublicKey,
+			responderRootObfuscationSecret,
+			false,
+			[]byte("request"))
+		if err != nil {
+			t.Fatalf("NewRoundTrip failed: %v", err)
+		}
+		roundTrip.SetShareSessionOptimistically()
+		return roundTrip
+	}
+
+	// beginHandshake completes the initiator's side of a new session
+	// handshake and returns the last handshake message, which is not yet
+	// delivered.
+	beginHandshake := func(
+		t *testing.T,
+		responderSessions *ResponderSessions,
+		roundTrip *InitiatorRoundTrip) []byte {
+
+		sendPacket, isRequestPacket, err := roundTrip.Next(nil, nil)
+		if err != nil || isRequestPacket {
+			t.Fatalf("unexpected first packet: %v %v", isRequestPacket, err)
+		}
+		receivedPacket, err := responderSessions.HandlePacket(
+			sendPacket, handleRequest)
+		if err != nil {
+			t.Fatalf("HandlePacket failed: %v", err)
+		}
+		lastHandshakePacket, isEstablished, err := roundTrip.Next(
+			nil, receivedPacket)
+		if err != nil || !isEstablished {
+			t.Fatalf("unexpected handshake state: %v %v", isEstablished, err)
+		}
+		return lastHandshakePacket
+	}
+
+	shareSession := func(
+		t *testing.T,
+		initiatorSessions *InitiatorSessions) (*InitiatorRoundTrip, []byte) {
+
+		roundTrip := newRoundTrip(t, initiatorSessions)
+		sendPacket, isRequestPacket, err := roundTrip.Next(nil, nil)
+		if err != nil || !isRequestPacket {
+			t.Fatalf("unexpected first packet: %v %v", isRequestPacket, err)
+		}
+		return roundTrip, sendPacket
+	}
+
+	// handlePacketsConcurrently delivers the packets to the responder at the
+	// same time, and checks that each round trip receives a reset session
+	// token and then establishes a new session.
+	handlePacketsConcurrently := func(
+		t *testing.T,
+		responderSessions *ResponderSessions,
+		roundTrips []*InitiatorRoundTrip,
+		packets [][]byte) {
+
+		outPackets := make([][]byte, len(packets))
+		start := make(chan struct{})
+		var waitGroup sync.WaitGroup
+		for i := range packets {
+			waitGroup.Add(1)
+			go func(i int) {
+				defer waitGroup.Done()
+				<-start
+				outPackets[i], _ = responderSessions.HandlePacket(
+					packets[i], handleRequest)
+			}(i)
+		}
+		close(start)
+		waitGroup.Wait()
+
+		for i, roundTrip := range roundTrips {
+			if outPackets[i] == nil {
+				t.Fatalf("unexpected nil packet")
+			}
+			sendPacket, _, err := roundTrip.Next(nil, outPackets[i])
+			if err != nil {
+				t.Fatalf("Next failed: %v", err)
+			}
+			if !roundTrip.DidResetSession() {
+				t.Fatalf("unexpected session not reset")
+			}
+			receivedPacket, err := responderSessions.HandlePacket(
+				sendPacket, handleRequest)
+			if err != nil {
+				t.Fatalf("HandlePacket failed: %v", err)
+			}
+			sendPacket, _, err = roundTrip.Next(nil, receivedPacket)
+			if err != nil {
+				t.Fatalf("Next failed: %v", err)
+			}
+			receivedPacket, err = responderSessions.HandlePacket(
+				sendPacket, handleRequest)
+			if err != nil || receivedPacket != nil {
+				t.Fatalf("unexpected HandlePacket result: %v", err)
+			}
+		}
+	}
+
+	// Each case is repeated, as the packets race to create the session.
+	repeats := 50
+
+	for _, knownInitiators := range []bool{true, false} {
+
+		t.Run(fmt.Sprintf("round trips sharing a session: known initiators %v",
+			knownInitiators), func(t *testing.T) {
+
+			for i := 0; i < repeats; i++ {
+
+				// A session is established with one responder, and round
+				// trips share it. The packets are then delivered to a new
+				// responder, which has no session with that ID.
+
+				responderSessions := newResponderSessions(t, knownInitiators)
+				initiatorSessions := NewInitiatorSessions(initiatorPrivateKey)
+
+				lastHandshakePacket := beginHandshake(
+					t, responderSessions, newRoundTrip(t, initiatorSessions))
+				receivedPacket, err := responderSessions.HandlePacket(
+					lastHandshakePacket, handleRequest)
+				if err != nil || receivedPacket != nil {
+					t.Fatalf("unexpected HandlePacket result: %v", err)
+				}
+
+				var roundTrips []*InitiatorRoundTrip
+				var packets [][]byte
+				for j := 0; j < 8; j++ {
+					roundTrip, sendPacket := shareSession(t, initiatorSessions)
+					roundTrips = append(roundTrips, roundTrip)
+					packets = append(packets, sendPacket)
+				}
+
+				handlePacketsConcurrently(
+					t,
+					newResponderSessions(t, knownInitiators),
+					roundTrips,
+					packets)
+			}
+		})
+	}
+
+	t.Run("last handshake message and round trip sharing a session", func(t *testing.T) {
+
+		for i := 0; i < repeats; i++ {
+
+			// The initiator's side of the handshake completes with one
+			// responder, and a round trip shares the session. The last
+			// handshake message and the round trip's packet are then
+			// delivered to a new responder, which has no session with that
+			// ID.
+
+			responderSessions := newResponderSessions(t, true)
+			initiatorSessions := NewInitiatorSessions(initiatorPrivateKey)
+
+			ownerRoundTrip := newRoundTrip(t, initiatorSessions)
+			lastHandshakePacket := beginHandshake(
+				t, responderSessions, ownerRoundTrip)
+
+			roundTrip, sendPacket := shareSession(t, initiatorSessions)
+
+			handlePacketsConcurrently(
+				t,
+				newResponderSessions(t, true),
+				[]*InitiatorRoundTrip{ownerRoundTrip, roundTrip},
+				[][]byte{lastHandshakePacket, sendPacket})
+		}
+	})
+}
+
+func TestSessionShareOptimistically(t *testing.T) {
+
+	responderPrivateKey, err := GenerateSessionPrivateKey()
+	if err != nil {
+		t.Fatalf("GenerateSessionPrivateKey failed: %v", err)
+	}
+	responderPublicKey, err := responderPrivateKey.GetPublicKey()
+	if err != nil {
+		t.Fatalf("GetPublicKey failed: %v", err)
+	}
+	responderRootObfuscationSecret, err := GenerateRootObfuscationSecret()
+	if err != nil {
+		t.Fatalf("GenerateRootObfuscationSecret failed: %v", err)
+	}
+	initiatorPrivateKey, err := GenerateSessionPrivateKey()
+	if err != nil {
+		t.Fatalf("GenerateSessionPrivateKey failed: %v", err)
+	}
+	initiatorPublicKey, err := initiatorPrivateKey.GetPublicKey()
+	if err != nil {
+		t.Fatalf("GetPublicKey failed: %v", err)
+	}
+
+	// Each test case starts with new initiator and responder sessions. The
+	// request handler returns no response, as for a one-way request.
+
+	type testState struct {
+		initiatorSessions *InitiatorSessions
+		responderSessions *ResponderSessions
+		handledRequests   int
+	}
+
+	newTestState := func(t *testing.T) *testState {
+		responderSessions, err := NewResponderSessionsForKnownInitiators(
+			responderPrivateKey,
+			responderRootObfuscationSecret,
+			[]SessionPublicKey{initiatorPublicKey},
+			-1)
+		if err != nil {
+			t.Fatalf("NewResponderSessionsForKnownInitiators failed: %v", err)
+		}
+		return &testState{
+			initiatorSessions: NewInitiatorSessions(initiatorPrivateKey),
+			responderSessions: responderSessions,
+		}
+	}
+
+	handlePacket := func(state *testState, packet []byte) ([]byte, error) {
+		return state.responderSessions.HandlePacket(
+			packet,
+			func(ID, []byte) ([]byte, error) {
+				state.handledRequests += 1
+				return nil, nil
+			})
+	}
+
+	newRoundTrip := func(
+		t *testing.T, state *testState, optimistic bool) *InitiatorRoundTrip {
+
+		roundTrip, err := state.initiatorSessions.NewRoundTrip(
+			responderPublicKey,
+			responderRootObfuscationSecret,
+			false,
+			[]byte("request"))
+		if err != nil {
+			t.Fatalf("NewRoundTrip failed: %v", err)
+		}
+		if optimistic {
+			roundTrip.SetShareSessionOptimistically()
+		}
+		return roundTrip
+	}
+
+	// runRoundTrip relays packets between the round trip and the responder,
+	// starting with the specified packet to send to the responder, until the
+	// responder returns no packet. It returns the number of packets relayed
+	// from the responder to the initiator and whether a session was reset.
+	runRoundTrip := func(
+		t *testing.T,
+		state *testState,
+		roundTrip *InitiatorRoundTrip,
+		sendPacket []byte) (int, bool) {
+
+		relays := 0
+		didReset := false
+		for {
+			receivedPacket, err := handlePacket(state, sendPacket)
+			if err != nil && receivedPacket == nil {
+				t.Fatalf("HandlePacket failed: %v", err)
+			}
+			if receivedPacket == nil {
+				return relays, didReset
+			}
+			relays += 1
+			sendPacket, _, err = roundTrip.Next(nil, receivedPacket)
+			if err != nil {
+				t.Fatalf("Next failed: %v", err)
+			}
+			if roundTrip.DidResetSession() {
+				didReset = true
+			}
+		}
+	}
+
+	// startHandshake starts a new session handshake for the round trip and
+	// returns the first handshake message.
+	startHandshake := func(
+		t *testing.T,
+		roundTrip *InitiatorRoundTrip) []byte {
+
+		sendPacket, isRequestPacket, err := roundTrip.Next(nil, nil)
+		if err != nil {
+			t.Fatalf("Next failed: %v", err)
+		}
+		if isRequestPacket {
+			t.Fatalf("unexpected shared session")
+		}
+		return sendPacket
+	}
+
+	// completeHandshake continues the handshake up to but not including
+	// delivery of the last handshake message, which is returned.
+	completeHandshake := func(
+		t *testing.T,
+		state *testState,
+		roundTrip *InitiatorRoundTrip,
+		sendPacket []byte) []byte {
+
+		receivedPacket, err := handlePacket(state, sendPacket)
+		if err != nil {
+			t.Fatalf("HandlePacket failed: %v", err)
+		}
+		lastHandshakePacket, isEstablished, err := roundTrip.Next(nil, receivedPacket)
+		if err != nil {
+			t.Fatalf("Next failed: %v", err)
+		}
+		if !isEstablished {
+			t.Fatalf("unexpected unestablished session")
+		}
+		return lastHandshakePacket
+	}
+
+	beginHandshake := func(
+		t *testing.T,
+		state *testState,
+		roundTrip *InitiatorRoundTrip) []byte {
+
+		return completeHandshake(
+			t, state, roundTrip, startHandshake(t, roundTrip))
+	}
+
+	// shareSession starts a new round trip that shares the cached session
+	// and returns the round trip and its request packet.
+	shareSession := func(
+		t *testing.T,
+		state *testState) (*InitiatorRoundTrip, []byte) {
+
+		roundTrip := newRoundTrip(t, state, true)
+		sendPacket, isRequestPacket, err := roundTrip.Next(nil, nil)
+		if err != nil {
+			t.Fatalf("Next failed: %v", err)
+		}
+		if !isRequestPacket {
+			t.Fatalf("unexpected unshared session")
+		}
+		return roundTrip, sendPacket
+	}
+
+	// resetAndBeginHandshake delivers the packet to the responder, which
+	// returns a reset session token. The round trip then starts a new
+	// session handshake, which continues as in completeHandshake.
+	resetAndBeginHandshake := func(
+		t *testing.T,
+		state *testState,
+		roundTrip *InitiatorRoundTrip,
+		sendPacket []byte) []byte {
+
+		resetPacket, _ := handlePacket(state, sendPacket)
+		if resetPacket == nil {
+			t.Fatalf("unexpected nil packet")
+		}
+		sendPacket, isRequestPacket, err := roundTrip.Next(nil, resetPacket)
+		if err != nil {
+			t.Fatalf("Next failed: %v", err)
+		}
+		if !roundTrip.DidResetSession() {
+			t.Fatalf("unexpected session not reset")
+		}
+		if isRequestPacket {
+			t.Fatalf("unexpected shared session after reset")
+		}
+		return completeHandshake(t, state, roundTrip, sendPacket)
+	}
+
+	t.Run("share session", func(t *testing.T) {
+
+		state := newTestState(t)
+
+		roundTrip := newRoundTrip(t, state, true)
+		lastHandshakePacket := beginHandshake(t, state, roundTrip)
+
+		// The first packet sent on the shared session has nonce 1.
+
+		session := state.initiatorSessions.sessions[responderPublicKey]
+		if !session.isReadyToShare(nil) {
+			t.Fatalf("unexpected session not ready to share")
+		}
+		if session.send.Nonce() != 1 {
+			t.Fatalf("unexpected nonce: %d", session.send.Nonce())
+		}
+
+		relays, _ := runRoundTrip(t, state, roundTrip, lastHandshakePacket)
+		if relays != 0 || state.handledRequests != 1 {
+			t.Fatalf("unexpected round trip: %d %d", relays, state.handledRequests)
+		}
+
+		for i := 0; i < 3; i++ {
+
+			roundTrip := newRoundTrip(t, state, true)
+			sendPacket, isRequestPacket, err := roundTrip.Next(nil, nil)
+			if err != nil {
+				t.Fatalf("Next failed: %v", err)
+			}
+			if !isRequestPacket {
+				t.Fatalf("unexpected unshared session")
+			}
+			relays, didReset := runRoundTrip(t, state, roundTrip, sendPacket)
+			if relays != 0 || didReset || state.handledRequests != i+2 {
+				t.Fatalf("unexpected round trip: %d %v %d",
+					relays, didReset, state.handledRequests)
+			}
+		}
+	})
+
+	t.Run("last handshake message not delivered", func(t *testing.T) {
+
+		state := newTestState(t)
+
+		// The initiator's handshake completes, but the last handshake
+		// message is not delivered to the responder.
+
+		_ = beginHandshake(t, state, newRoundTrip(t, state, true))
+
+		// The next round trip shares the session, receives a reset session
+		// token, establishes a new session, and succeeds.
+
+		roundTrip := newRoundTrip(t, state, true)
+		sendPacket, isRequestPacket, err := roundTrip.Next(nil, nil)
+		if err != nil {
+			t.Fatalf("Next failed: %v", err)
+		}
+		if !isRequestPacket {
+			t.Fatalf("unexpected unshared session")
+		}
+		relays, didReset := runRoundTrip(t, state, roundTrip, sendPacket)
+		if relays != 2 || !didReset || state.handledRequests != 1 {
+			t.Fatalf("unexpected round trip: %d %v %d",
+				relays, didReset, state.handledRequests)
+		}
+
+		// The new session is shared.
+
+		roundTrip = newRoundTrip(t, state, true)
+		sendPacket, isRequestPacket, err = roundTrip.Next(nil, nil)
+		if err != nil {
+			t.Fatalf("Next failed: %v", err)
+		}
+		if !isRequestPacket {
+			t.Fatalf("unexpected unshared session")
+		}
+		relays, didReset = runRoundTrip(t, state, roundTrip, sendPacket)
+		if relays != 0 || didReset || state.handledRequests != 2 {
+			t.Fatalf("unexpected round trip: %d %v %d",
+				relays, didReset, state.handledRequests)
+		}
+	})
+
+	t.Run("last handshake message delivered late", func(t *testing.T) {
+
+		state := newTestState(t)
+
+		ownerRoundTrip := newRoundTrip(t, state, true)
+		lastHandshakePacket := beginHandshake(t, state, ownerRoundTrip)
+
+		// A round trip sharing the session reaches the responder before the
+		// last handshake message. Both round trips succeed.
+
+		roundTrip := newRoundTrip(t, state, true)
+		sendPacket, isRequestPacket, err := roundTrip.Next(nil, nil)
+		if err != nil {
+			t.Fatalf("Next failed: %v", err)
+		}
+		if !isRequestPacket {
+			t.Fatalf("unexpected unshared session")
+		}
+		relays, didReset := runRoundTrip(t, state, roundTrip, sendPacket)
+		if relays != 2 || !didReset || state.handledRequests != 1 {
+			t.Fatalf("unexpected round trip: %d %v %d",
+				relays, didReset, state.handledRequests)
+		}
+
+		relays, didReset = runRoundTrip(
+			t, state, ownerRoundTrip, lastHandshakePacket)
+		if !didReset || state.handledRequests != 2 {
+			t.Fatalf("unexpected round trip: %d %v %d",
+				relays, didReset, state.handledRequests)
+		}
+	})
+
+	t.Run("new session after reset", func(t *testing.T) {
+
+		state := newTestState(t)
+
+		// The initiator's handshake completes, but the last handshake
+		// message is not delivered to the responder. Two round trips then
+		// share the session.
+
+		_ = beginHandshake(t, state, newRoundTrip(t, state, true))
+
+		firstRoundTrip, firstPacket := shareSession(t, state)
+		secondRoundTrip, secondPacket := shareSession(t, state)
+
+		// Each round trip receives a reset session token and starts a new
+		// session handshake. The first round trip's new session is ready to
+		// share before the second round trip is reset, but the second
+		// round trip does not share it, as the first round trip's last
+		// handshake message is not yet delivered.
+
+		firstLastHandshakePacket := resetAndBeginHandshake(
+			t, state, firstRoundTrip, firstPacket)
+
+		if !state.initiatorSessions.sessions[responderPublicKey].isReadyToShare(nil) {
+			t.Fatalf("unexpected session not ready to share")
+		}
+
+		secondLastHandshakePacket := resetAndBeginHandshake(
+			t, state, secondRoundTrip, secondPacket)
+
+		_, _ = runRoundTrip(t, state, firstRoundTrip, firstLastHandshakePacket)
+		_, _ = runRoundTrip(t, state, secondRoundTrip, secondLastHandshakePacket)
+		if state.handledRequests != 2 {
+			t.Fatalf("unexpected handled requests: %d", state.handledRequests)
+		}
+	})
+
+	t.Run("ready to share only once", func(t *testing.T) {
+
+		state := newTestState(t)
+
+		// The initiator's handshake completes, but the last handshake
+		// message is not delivered to the responder.
+
+		_ = beginHandshake(t, state, newRoundTrip(t, state, true))
+
+		// The first round trip shares the session, receives a reset session
+		// token, and establishes a new session, which is set as ready to
+		// share.
+
+		firstRoundTrip, firstPacket := shareSession(t, state)
+		lastHandshakePacket := resetAndBeginHandshake(
+			t, state, firstRoundTrip, firstPacket)
+
+		if !state.initiatorSessions.sessions[responderPublicKey].isReadyToShare(nil) {
+			t.Fatalf("unexpected session not ready to share")
+		}
+
+		// A second round trip shares the new session and reaches the
+		// responder before the first round trip's last handshake message.
+		// The first round trip receives another reset session token and
+		// establishes another session.
+
+		_, secondPacket := shareSession(t, state)
+		resetPacket, _ := handlePacket(state, secondPacket)
+		if resetPacket == nil {
+			t.Fatalf("unexpected nil packet")
+		}
+
+		lastHandshakePacket = resetAndBeginHandshake(
+			t, state, firstRoundTrip, lastHandshakePacket)
+
+		// The first round trip has already set a session as ready to share,
+		// so this session is not set as ready to share, and no other round
+		// trip shares it.
+
+		if state.initiatorSessions.sessions[responderPublicKey].isReadyToShare(nil) {
+			t.Fatalf("unexpected session ready to share")
+		}
+
+		relays, _ := runRoundTrip(t, state, firstRoundTrip, lastHandshakePacket)
+		if relays != 0 || state.handledRequests != 1 {
+			t.Fatalf("unexpected round trip: %d %d", relays, state.handledRequests)
+		}
+
+		_ = startHandshake(t, newRoundTrip(t, state, true))
+	})
+
+	t.Run("different root obfuscation secret", func(t *testing.T) {
+
+		state := newTestState(t)
+
+		roundTrip := newRoundTrip(t, state, true)
+		_, _ = runRoundTrip(
+			t, state, roundTrip, beginHandshake(t, state, roundTrip))
+
+		// A round trip for the same responder public key and a different
+		// responder root obfuscation secret does not share the session.
+
+		otherRootObfuscationSecret, err := GenerateRootObfuscationSecret()
+		if err != nil {
+			t.Fatalf("GenerateRootObfuscationSecret failed: %v", err)
+		}
+
+		roundTrip, err = state.initiatorSessions.NewRoundTrip(
+			responderPublicKey,
+			otherRootObfuscationSecret,
+			false,
+			[]byte("request"))
+		if err != nil {
+			t.Fatalf("NewRoundTrip failed: %v", err)
+		}
+		roundTrip.SetShareSessionOptimistically()
+
+		_, isRequestPacket, err := roundTrip.Next(nil, nil)
+		if err != nil {
+			t.Fatalf("Next failed: %v", err)
+		}
+		if isRequestPacket {
+			t.Fatalf("unexpected shared session")
+		}
+	})
+
+	for _, optimistic := range []bool{true, false} {
+
+		t.Run(fmt.Sprintf("replace cached session: optimistic %v", optimistic), func(t *testing.T) {
+
+			state := newTestState(t)
+
+			// Two round trips concurrently establish new sessions. The
+			// second handshake completes after the first.
+
+			firstRoundTrip := newRoundTrip(t, state, optimistic)
+			firstPacket := startHandshake(t, firstRoundTrip)
+
+			secondRoundTrip := newRoundTrip(t, state, optimistic)
+			secondPacket := startHandshake(t, secondRoundTrip)
+
+			firstLastHandshakePacket := completeHandshake(
+				t, state, firstRoundTrip, firstPacket)
+			firstSession := state.initiatorSessions.sessions[responderPublicKey]
+
+			secondLastHandshakePacket := completeHandshake(
+				t, state, secondRoundTrip, secondPacket)
+			cachedSession := state.initiatorSessions.sessions[responderPublicKey]
+
+			// With optimistic sharing, the first session is ready to share
+			// and is not replaced. Otherwise, the most recently established
+			// session is cached.
+
+			if optimistic != (cachedSession == firstSession) {
+				t.Fatalf("unexpected cached session")
+			}
+
+			_, _ = runRoundTrip(t, state, firstRoundTrip, firstLastHandshakePacket)
+			_, _ = runRoundTrip(t, state, secondRoundTrip, secondLastHandshakePacket)
+			if state.handledRequests != 2 {
+				t.Fatalf("unexpected handled requests: %d", state.handledRequests)
+			}
 		})
 	}
 }

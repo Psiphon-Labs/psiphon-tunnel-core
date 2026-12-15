@@ -332,11 +332,15 @@ func deriveKey(obfuscatorSeed, keyword, iv []byte) ([]byte, error) {
 	h.Write(obfuscatorSeed)
 	h.Write(keyword)
 	h.Write(iv)
-	digest := h.Sum(nil)
+	// Each digest is written into the same buffer, to avoid allocating a new
+	// digest in every iteration. The previous digest has already been written
+	// to the hash when Sum overwrites it.
+	var buffer [sha1.Size]byte
+	digest := h.Sum(buffer[:0])
 	for i := 0; i < OBFUSCATE_HASH_ITERATIONS; i++ {
 		h.Reset()
 		h.Write(digest)
-		digest = h.Sum(nil)
+		digest = h.Sum(digest[:0])
 	}
 	if len(digest) < OBFUSCATE_KEY_LENGTH {
 		return nil, errors.TraceNew("insufficient bytes for obfuscation key")

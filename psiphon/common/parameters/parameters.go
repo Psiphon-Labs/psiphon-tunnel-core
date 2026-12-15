@@ -468,6 +468,7 @@ const (
 	InproxyClientShareBrokerClientTransportProbability      = "InproxyClientShareBrokerClientTransportProbability"
 	InproxyProxyShareBrokerClientTransportProbability       = "InproxyProxyShareBrokerClientTransportProbability"
 	InproxyProxyPersonalReturnHomePeriod                    = "InproxyProxyPersonalReturnHomePeriod"
+	InproxyProxyPersonalReturnHomeJitter                    = "InproxyProxyPersonalReturnHomeJitter"
 	InproxyBrokerRoundTripStatusCodeFailureThreshold        = "InproxyBrokerRoundTripStatusCodeFailureThreshold"
 	InproxyLimitDTLSFingerprintsProbability                 = "InproxyLimitDTLSFingerprintsProbability"
 	InproxyLimitDTLSFingerprints                            = "InproxyLimitDTLSFingerprints"
@@ -503,6 +504,7 @@ const (
 	InproxyClientDiscoverNATTimeout                         = "InproxyClientDiscoverNATTimeout"
 	InproxyWebRTCAnswerTimeout                              = "InproxyWebRTCAnswerTimeout"
 	InproxyWebRTCAwaitPortMappingTimeout                    = "InproxyWebRTCAwaitPortMappingTimeout"
+	InproxyWebRTCAwaitICEGatheringTimeout                   = "InproxyWebRTCAwaitICEGatheringTimeout"
 	InproxyProxyWebRTCAwaitReadyToProxyTimeout              = "InproxyProxyWebRTCAwaitReadyToProxyTimeout"
 	InproxyClientWebRTCAwaitReadyToProxyTimeout             = "InproxyClientWebRTCAwaitReadyToProxyTimeout"
 	InproxyProxyDestinationDialTimeout                      = "InproxyProxyDestinationDialTimeout"
@@ -1191,6 +1193,7 @@ var defaultParameters = map[string]struct {
 	InproxyClientShareBrokerClientTransportProbability: {value: 0.0, minimum: 0.0},
 	InproxyProxyShareBrokerClientTransportProbability:  {value: 0.0, minimum: 0.0},
 	InproxyProxyPersonalReturnHomePeriod:               {value: 10 * time.Minute, minimum: time.Duration(0)},
+	InproxyProxyPersonalReturnHomeJitter:               {value: 0.5, minimum: 0.0},
 	InproxyBrokerRoundTripStatusCodeFailureThreshold:   {value: 2 * time.Second, minimum: time.Duration(0), flags: useNetworkLatencyMultiplier},
 	InproxyDTLSRandomizationProbability:                {value: 0.5, minimum: 0.0},
 	InproxyLimitDTLSFingerprintsProbability:            {value: 1.0, minimum: 0.0},
@@ -1227,6 +1230,7 @@ var defaultParameters = map[string]struct {
 	InproxyClientDiscoverNATTimeout:                    {value: 10 * time.Second, minimum: time.Duration(0), flags: useNetworkLatencyMultiplier},
 	InproxyWebRTCAnswerTimeout:                         {value: 20 * time.Second, minimum: time.Duration(0), flags: useNetworkLatencyMultiplier},
 	InproxyWebRTCAwaitPortMappingTimeout:               {value: 2 * time.Second, minimum: time.Duration(0), flags: useNetworkLatencyMultiplier},
+	InproxyWebRTCAwaitICEGatheringTimeout:              {value: 1 * time.Second, minimum: time.Duration(0), flags: useNetworkLatencyMultiplier},
 	InproxyProxyWebRTCAwaitReadyToProxyTimeout:         {value: 30 * time.Second, minimum: time.Duration(0), flags: useNetworkLatencyMultiplier},
 	InproxyClientWebRTCAwaitReadyToProxyTimeout:        {value: 20 * time.Second, minimum: time.Duration(0), flags: useNetworkLatencyMultiplier},
 	InproxyProxyDestinationDialTimeout:                 {value: 20 * time.Second, minimum: time.Duration(0), flags: useNetworkLatencyMultiplier},

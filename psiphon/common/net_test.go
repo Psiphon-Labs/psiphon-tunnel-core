@@ -70,6 +70,84 @@ func TestLRUConns(t *testing.T) {
 	}
 }
 
+func TestIsIPv4EmbeddedBogon(t *testing.T) {
+
+	testCases := []struct {
+		IP       string
+		expected bool
+	}{
+		// NAT64 well-known prefix
+		{"64:ff9b::7f00:1", true},
+		{"64:ff9b::a9fe:a9fe", true},
+		{"64:ff9b::a00:1", true},
+		{"64:ff9b::808:808", false},
+
+		// NAT64 local-use prefix
+		{"64:ff9b:1::808:808", true},
+		{"64:ff9b:1:ffff::1", true},
+		{"64:ff9b:2::808:808", false},
+
+		// IPv4-compatible IPv6 addresses
+		{"::127.0.0.1", true},
+		{"::169.254.169.254", true},
+		{"::10.0.0.1", true},
+		{"::8.8.8.8", false},
+
+		// Not checked by isIPv4EmbeddedBogon
+		{"127.0.0.1", false},
+		{"::ffff:127.0.0.1", false},
+		{"8.8.8.8", false},
+		{"2001:4860:4860::8888", false},
+		{"fc00::1", false},
+	}
+
+	for _, testCase := range testCases {
+		if isIPv4EmbeddedBogon(net.ParseIP(testCase.IP)) != testCase.expected {
+			t.Errorf("unexpected result for %s", testCase.IP)
+		}
+	}
+
+	// IPv4-mapped IPv6 addresses are checked by IsBogon.
+	if !IsBogon(net.ParseIP("::ffff:127.0.0.1")) {
+		t.Errorf("unexpected non-bogon")
+	}
+}
+
+func TestIsBogonDestination(t *testing.T) {
+
+	testCases := []struct {
+		IP       string
+		expected bool
+	}{
+		{"127.0.0.1", true},
+		{"::ffff:127.0.0.1", true},
+		{"fc00::1", true},
+		{"64:ff9b::7f00:1", true},
+		{"64:ff9b:1::808:808", true},
+		{"::127.0.0.1", true},
+		{"8.8.8.8", false},
+		{"64:ff9b::808:808", false},
+		{"2001:4860:4860::8888", false},
+	}
+
+	for _, testCase := range testCases {
+		if IsBogonDestination(net.ParseIP(testCase.IP)) != testCase.expected {
+			t.Errorf("unexpected result for %s", testCase.IP)
+		}
+	}
+
+	// Callers also pass nil and 4-byte IPv4 addresses.
+	if IsBogonDestination(nil) {
+		t.Errorf("unexpected bogon")
+	}
+	if !IsBogonDestination(net.ParseIP("127.0.0.1").To4()) {
+		t.Errorf("unexpected non-bogon")
+	}
+	if IsBogonDestination(net.ParseIP("8.8.8.8").To4()) {
+		t.Errorf("unexpected bogon")
+	}
+}
+
 func TestIsBogon(t *testing.T) {
 	if IsBogon(net.ParseIP("8.8.8.8")) {
 		t.Errorf("unexpected bogon")

@@ -63,6 +63,11 @@ type TrafficRulesSet struct {
 	//
 	// When ExceptFilter is present, a client must match Filter and not match
 	// ExceptFilter.
+	//
+	// Note: filter fields that depend on the handshake, such as
+	// AuthorizedAccessTypes, do not match before the client's handshake
+	// completes. Until then, an ExceptFilter that uses these fields does not
+	// match, and Rules apply to every client that matches Filter.
 	FilteredRules []struct {
 		Filter       TrafficRulesFilter
 		ExceptFilter *TrafficRulesFilter
@@ -137,6 +142,13 @@ type TrafficRulesSet struct {
 
 	// MeekRateLimiterMaxEntries specifies a maximum size for the rate limit
 	// history.
+	//
+	// A default of DEFAULT_MEEK_RATE_LIMITER_MAX_ENTRIES is used when
+	// MeekRateLimiterMaxEntries is 0.
+	//
+	// Limitation: the rate limit history is created with this size when the
+	// meek server starts. A new value in a reloaded traffic rules file does
+	// not resize the history; it takes effect when psiphond restarts.
 	MeekRateLimiterMaxEntries int
 }
 
@@ -384,6 +396,7 @@ func NewTrafficRulesSet(filename string) (*TrafficRulesSet, error) {
 			set.MeekRateLimiterASNs = newSet.MeekRateLimiterASNs
 			set.MeekRateLimiterCities = newSet.MeekRateLimiterCities
 			set.MeekRateLimiterGarbageCollectionTriggerCount = newSet.MeekRateLimiterGarbageCollectionTriggerCount
+			set.MeekRateLimiterMaxEntries = newSet.MeekRateLimiterMaxEntries
 			set.DefaultRules = newSet.DefaultRules
 			set.FilteredRules = newSet.FilteredRules
 

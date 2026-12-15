@@ -43,8 +43,13 @@ import (
 // borrowing buffers from a CachedResponseBufferPool, if
 // available. When Reset is called, borrowed buffers are
 // released back to the pool.
+//
+// The fixed-size buffer is allocated when response data is
+// first written, so a CachedResponse that never caches any
+// response data does not allocate the buffer.
 type CachedResponse struct {
 	buffers            [][]byte
+	bufferSize         int
 	readPosition       int
 	readAvailable      int
 	writeIndex         int
@@ -60,7 +65,8 @@ func NewCachedResponse(
 	extendedBufferPool *CachedResponseBufferPool) *CachedResponse {
 
 	return &CachedResponse{
-		buffers:            [][]byte{make([]byte, bufferSize)},
+		buffers:            [][]byte{nil},
+		bufferSize:         bufferSize,
 		extendedBufferPool: extendedBufferPool,
 	}
 }
@@ -68,8 +74,8 @@ func NewCachedResponse(
 // Reset reinitializes the CachedResponse state to have
 // no buffered response and releases all extended buffers
 // back to the pool.
-// Reset _must_ be called before discarding a CachedResponse
-// or extended buffers will not be released.
+// Reset or Release _must_ be called before discarding a
+// CachedResponse or extended buffers will not be released.
 func (response *CachedResponse) Reset() {
 	for i, buffer := range response.buffers {
 		if i > 0 {
@@ -82,6 +88,15 @@ func (response *CachedResponse) Reset() {
 	response.writeIndex = 0
 	response.writeBufferIndex = 0
 	response.overwriting = false
+}
+
+// Release resets the CachedResponse, as Reset does, and also
+// releases the fixed-size buffer. Release is called when the
+// CachedResponse will no longer be used, and it may be called
+// more than once.
+func (response *CachedResponse) Release() {
+	response.Reset()
+	response.buffers[0] = nil
 }
 
 // Available returns the size of the buffered response data.
@@ -186,6 +201,12 @@ func (response *CachedResponse) CopyFromPosition(
 //
 // Write conforms to the io.Writer interface.
 func (response *CachedResponse) Write(data []byte) (int, error) {
+
+	// Allocate the fixed-size buffer on the first write of response
+	// data. Once allocated, the buffer is retained across Resets.
+	if len(data) > 0 && response.buffers[0] == nil {
+		response.buffers[0] = make([]byte, response.bufferSize)
+	}
 
 	dataIndex := 0
 

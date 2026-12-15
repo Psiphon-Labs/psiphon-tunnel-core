@@ -3060,7 +3060,7 @@ func processPacket(
 
 			(direction == packetDirectionServerUpstream &&
 				!session.allowBogons &&
-				common.IsBogon(destinationIPAddress)) ||
+				common.IsBogonDestination(destinationIPAddress)) ||
 
 			// Client-to-client packets are disallowed even when other bogons are
 			// allowed.

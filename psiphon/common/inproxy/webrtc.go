@@ -36,6 +36,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/Psiphon-Labs/covert-dtls/pkg/fingerprints"
 	"github.com/Psiphon-Labs/covert-dtls/pkg/mimicry"
@@ -63,6 +64,8 @@ import (
 
 const (
 	portMappingAwaitTimeout = 2 * time.Second
+
+	iceGatheringAwaitTimeout = 1 * time.Second
 
 	readyToProxyAwaitTimeout = 20 * time.Second
 
@@ -968,6 +971,35 @@ func newWebRTCConn(
 			return nil, nil, nil, errors.Trace(ctx.Err())
 		}
 
+		// When the port mapping is obtained first and STUN candidates are
+		// expected, also await ICE completion for a short period, so that
+		// the SDP has both the port mapping candidate and any
+		// server-reflexive candidates. A router may grant a port mapping
+		// that doesn't forward traffic, in which case the port mapping
+		// candidate alone is of no use to the peer.
+		//
+		// The peer is waiting for this SDP, so the await timeout should be
+		// short.
+
+		if !iceCompleted && portMappingExternalAddr != "" && doSTUN {
+
+			timer := time.NewTimer(
+				common.ValueOrDefault(
+					config.WebRTCDialCoordinator.WebRTCAwaitICEGatheringTimeout(),
+					iceGatheringAwaitTimeout))
+			defer timer.Stop()
+
+			select {
+			case <-iceComplete:
+				iceCompleted = true
+			case <-timer.C:
+				// Continue without ICE completion
+			case <-ctx.Done():
+				return nil, nil, nil, errors.Trace(ctx.Err())
+			}
+			timer.Stop()
+		}
+
 		// When STUN is skipped and a port mapping is expected to be
 		// available, await a port mapping for a short period. In this
 		// scenario, pion ICE gathering may complete first, since it's only
@@ -986,7 +1018,10 @@ func newWebRTCConn(
 		//
 		// When the local NAT is known to be strictly limited, any STUN candidate
 		// is unlikely to work unless the peer's NAT is unlimited, so also await
-		// a port mapping in this case.
+		// a port mapping in this case. This applies even when the trial port
+		// mapping was not granted: that may have been a temporary condition, a
+		// port mapping is still attempted, and the await ends as soon as the
+		// attempt fails.
 		//
 		// Unknown is classified as strictly limited, but is excluded here; this
 		// case only applies when NAT discovery has run.
@@ -995,7 +1030,21 @@ func newWebRTCConn(
 		hasStrictlyLimitedNAT := natType != NATTypeUnknown &&
 			natType.Traversal() == NATTraversalStrictlyLimited
 
-		awaitPortMapping := !doSTUN || hasStrictlyLimitedNAT
+		// When this network granted a trial port mapping, a port mapping is
+		// expected, and port mapping types are reported to the broker, which
+		// may then match a peer that depends on a port mapping. Also await a
+		// port mapping in this case, including when the NAT type is unknown,
+		// unless the local NAT is known to be unlimited and any STUN
+		// candidate should work with any peer.
+		//
+		// In all cases, the await ends as soon as the port mapping attempt
+		// fails.
+
+		hasUnlimitedNAT := natType != NATTypeUnknown &&
+			natType.Traversal() == NATTraversalUnlimited
+
+		awaitPortMapping := !doSTUN || hasStrictlyLimitedNAT ||
+			(portMappingProbe.verified && !hasUnlimitedNAT)
 		if iceCompleted && portMappingExternalAddr == "" && doPortMapping && !awaitPortMapping {
 
 			// Check for no STUN candidates. This prepareSDPAddresses call is
@@ -1030,6 +1079,8 @@ func newWebRTCConn(
 
 			select {
 			case portMappingExternalAddr = <-portMapper.portMappingExternalAddress():
+			case <-portMapper.portMappingAttemptFailed():
+				// Continue without port mapping
 			case <-timer.C:
 				// Continue without port mapping
 			case <-ctx.Done():
@@ -1043,15 +1094,6 @@ func newWebRTCConn(
 			// Release any port mapping resources when not using it.
 			portMapper.close()
 			conn.portMapper = nil
-
-		} else if portMappingExternalAddr != "" {
-
-			// Update responding port mapping types for metrics.
-			//
-			// Limitation: if there are multiple responding protocol types, it's
-			// not known here which was used for this dial.
-			config.WebRTCDialCoordinator.SetPortMappingTypes(
-				portMapper.respondingPortMappingTypes())
 
 		}
 	}
@@ -2835,8 +2877,9 @@ func (conn *reliableConn) SetWriteDeadline(t time.Time) error {
 	return conn.quicStream.SetWriteDeadline(t)
 }
 
-// prepareSDPAddresses adjusts the SDP, pruning local network addresses and
-// adding any port mapping as a host candidate.
+// prepareSDPAddresses adjusts the SDP, pruning local network addresses,
+// replacing the related addresses of candidates, and adding any port mapping
+// as a host candidate.
 func prepareSDPAddresses(
 	encodedSDP []byte,
 	errorOnNoCandidates bool,
@@ -2860,7 +2903,8 @@ func prepareSDPAddresses(
 // filterSDPAddresses checks that the SDP does not contain an empty list of
 // candidates, bogon candidates, or candidates outside of the country and ASN
 // for the specified expectedGeoIPData. Invalid candidates are stripped and a
-// filtered SDP is returned. When errorOnNoCandidates is true and no candidates
+// filtered SDP is returned, with the related addresses of the remaining
+// candidates replaced. When errorOnNoCandidates is true and no candidates
 // remain, metrics are returned with an error and a nil SDP.
 func filterSDPAddresses(
 	encodedSDP []byte,
@@ -2882,6 +2926,61 @@ func filterSDPAddresses(
 		allowPrivateIPAddressCandidates,
 		filterPrivateIPAddressCandidates)
 	return filteredSDP, metrics, errors.Trace(err)
+}
+
+// isSingleSpaced indicates whether the only whitespace in value is single
+// spaces between fields.
+func isSingleSpaced(value string) bool {
+	previousIsSpace := true
+	for _, r := range value {
+		if r == ' ' {
+			if previousIsSpace {
+				return false
+			}
+			previousIsSpace = true
+			continue
+		}
+		if unicode.IsSpace(r) {
+			return false
+		}
+		previousIsSpace = false
+	}
+	return !previousIsSpace
+}
+
+// replaceICECandidateRelatedAddress replaces any related address and port in
+// an ICE candidate attribute value with the placeholder specified in RFC
+// 8839 section 5.1. A value with no related address is returned unchanged.
+func replaceICECandidateRelatedAddress(
+	value string, isIPv6 bool) (string, error) {
+
+	// Most candidates have no related address.
+
+	if !strings.Contains(value, " raddr ") {
+		return value, nil
+	}
+
+	// The fields are: foundation, component, transport, priority, address,
+	// port, "typ", type; then, optionally, "raddr", related address,
+	// "rport", related port; followed by any extensions.
+
+	fields := strings.Split(value, " ")
+
+	if len(fields) < 8 || fields[6] != "typ" {
+		return "", errors.TraceNew("unexpected ICE candidate fields")
+	}
+
+	if len(fields) < 12 || fields[8] != "raddr" || fields[10] != "rport" {
+		return "", errors.TraceNew("unexpected ICE candidate related address")
+	}
+
+	fields[9] = "0.0.0.0"
+	if isIPv6 {
+		fields[9] = "::"
+	}
+	fields[11] = "9"
+
+	return strings.Join(fields, " "), nil
 }
 
 // webRTCSDPMetrics are network capability metrics values for an SDP.
@@ -2992,7 +3091,7 @@ func processSDPAddresses(
 		// be a common LAN address that could be used in personal pairing mode.
 
 		hostIP := net.ParseIP(host)
-		if hostIP != nil && hostIP.To4() != nil && !common.IsBogon(hostIP) {
+		if isUsablePortMappingIP(hostIP) {
 
 			for _, component := range []webrtc.ICEComponent{webrtc.ICEComponentRTP, webrtc.ICEComponentRTCP} {
 
@@ -3043,6 +3142,16 @@ func processSDPAddresses(
 
 			if attribute.IsICECandidate() {
 
+				// ICE candidate fields are separated by single spaces. Fail
+				// the SDP when a candidate has any other whitespace, which
+				// parsers may split differently, so that the candidate
+				// checked here is the candidate that the peer parses.
+
+				if !isSingleSpaced(attribute.Value) {
+					return nil, nil, errors.TraceNew(
+						"unexpected ICE candidate whitespace")
+				}
+
 				candidate, err := ice.UnmarshalCandidate(attribute.Value)
 				if err != nil {
 					return nil, nil, errors.Trace(err)
@@ -3083,7 +3192,7 @@ func processSDPAddresses(
 
 				if !GetAllowBogonWebRTCConnections() &&
 					!(candidateIsPrivateIP && allowPrivateIPAddressCandidates) &&
-					common.IsBogon(candidateIP) {
+					common.IsBogonDestination(candidateIP) {
 
 					version := "IPv4"
 					if candidateIsIPv6 {
@@ -3179,6 +3288,22 @@ func processSDPAddresses(
 							continue
 						}
 					}
+				}
+
+				// A server reflexive candidate has a related address, which
+				// is the local address that the candidate was gathered
+				// from. The related address is not dialed. Replace it with
+				// the placeholder that RFC 8839 section 5.1 specifies, so
+				// that the local address is not sent to the peer.
+				//
+				// This is done for all candidates, including in personal
+				// pairing mode, where the local address may also be sent as
+				// a host candidate.
+
+				attribute.Value, err = replaceICECandidateRelatedAddress(
+					attribute.Value, candidateIsIPv6)
+				if err != nil {
+					return nil, nil, errors.Trace(err)
 				}
 
 				if candidateIsIPv4 {

@@ -304,3 +304,164 @@ func runTestProcessSDP() error {
 
 	return nil
 }
+
+func TestProcessSDPRelatedAddress(t *testing.T) {
+
+	// These addresses must not be bogons, apart from the private host
+	// candidate and the private related addresses; none are dialed.
+	candidates := []string{
+		"a=candidate:1 1 udp 2130706431 192.168.1.50 54321 typ host",
+		"a=candidate:2 1 udp 1694498815 1.1.1.1 40000 typ srflx raddr 192.168.1.50 rport 54321",
+		"a=candidate:3 1 udp 1694498815 1.0.0.1 40001 typ srflx raddr 1.0.0.2 rport 54322 generation 0",
+		"a=candidate:4 1 udp 1694498815 2606:4700:4700::1111 40002 typ srflx raddr fd00::1 rport 54323",
+	}
+
+	makeSDP := func(candidates []string) []byte {
+		return []byte(strings.Join(
+			append(append([]string{
+				"v=0",
+				"o=- 1 1 IN IP4 0.0.0.0",
+				"s=-",
+				"t=0 0",
+				"m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
+				"c=IN IP4 0.0.0.0",
+				"a=mid:0"},
+				candidates...),
+				"a=end-of-candidates",
+				""),
+			"\r\n"))
+	}
+
+	SDP := makeSDP(candidates)
+
+	getCandidates := func(processedSDP []byte) []string {
+		var processedCandidates []string
+		for _, line := range strings.Split(string(processedSDP), "\r\n") {
+			if strings.HasPrefix(line, "a=candidate:") {
+				processedCandidates = append(processedCandidates, line)
+			}
+		}
+		return processedCandidates
+	}
+
+	// The related address is replaced both when private IP addresses are not
+	// allowed and when they are allowed, as in personal pairing mode. The
+	// private host candidate is retained only when private IP addresses are
+	// allowed.
+
+	replacedCandidates := []string{
+		"a=candidate:2 1 udp 1694498815 1.1.1.1 40000 typ srflx raddr 0.0.0.0 rport 9",
+		"a=candidate:3 1 udp 1694498815 1.0.0.1 40001 typ srflx raddr 0.0.0.0 rport 9 generation 0",
+		"a=candidate:4 1 udp 1694498815 2606:4700:4700::1111 40002 typ srflx raddr :: rport 9",
+	}
+
+	for _, allowPrivateIPAddressCandidates := range []bool{false, true} {
+
+		expectedCandidates := replacedCandidates
+		if allowPrivateIPAddressCandidates {
+			expectedCandidates = append(
+				[]string{candidates[0]}, replacedCandidates...)
+		}
+
+		checkSDP := func(processedSDP []byte) {
+			t.Helper()
+			processedCandidates := getCandidates(processedSDP)
+			if len(processedCandidates) != len(expectedCandidates) {
+				t.Fatalf("unexpected candidate count: %d", len(processedCandidates))
+			}
+			for i, candidate := range processedCandidates {
+				if candidate != expectedCandidates[i] {
+					t.Errorf("unexpected candidate: %s", candidate)
+				}
+			}
+		}
+
+		preparedSDP, _, err := prepareSDPAddresses(
+			SDP, true, "", false, allowPrivateIPAddressCandidates)
+		if err != nil {
+			t.Fatalf("prepareSDPAddresses failed: %v", err)
+		}
+		checkSDP(preparedSDP)
+
+		filteredSDP, _, err := filterSDPAddresses(
+			SDP, true, nil, false, common.GeoIPData{},
+			allowPrivateIPAddressCandidates, false)
+		if err != nil {
+			t.Fatalf("filterSDPAddresses failed: %v", err)
+		}
+		checkSDP(filteredSDP)
+	}
+
+	// A candidate with an IPv6 address that contains a bogon IPv4 address is
+	// filtered.
+
+	filteredSDP, metrics, err := filterSDPAddresses(
+		makeSDP([]string{
+			"a=candidate:1 1 udp 2130706431 64:ff9b::7f00:1 54321 typ host",
+			candidates[1],
+		}),
+		true, nil, false, common.GeoIPData{}, false, false)
+	if err != nil {
+		t.Fatalf("filterSDPAddresses failed: %v", err)
+	}
+	if len(getCandidates(filteredSDP)) != 1 ||
+		len(metrics.filteredICECandidates) != 1 ||
+		!strings.Contains(metrics.filteredICECandidates[0], "bogon") {
+		t.Fatalf("unexpected filtered candidates: %v", metrics.filteredICECandidates)
+	}
+
+	// A candidate with whitespace other than single spaces is rejected. With
+	// tabs within its transport field, this candidate has the address
+	// 1.1.1.1 when split on spaces, and the address 127.0.0.1 when split on
+	// any whitespace.
+
+	_, _, err = filterSDPAddresses(
+		makeSDP([]string{
+			"a=candidate:1 1 udp\t1694498815\t127.0.0.1\t9\ttyp\thost\traddr\tx\trport" +
+				" 1 1.1.1.1 40000 typ srflx raddr 192.168.1.50 rport 54321",
+		}),
+		true, nil, false, common.GeoIPData{}, false, false)
+	if err == nil {
+		t.Fatalf("filterSDPAddresses unexpectedly succeeded")
+	}
+
+	for value, expected := range map[string]bool{
+		"1 1 udp 2130706431 1.1.1.1 54321 typ host": true,
+		"1":                   true,
+		"":                    false,
+		"1 1 udp\t2130706431": false,
+		"1  1 udp":            false,
+		" 1 1 udp":            false,
+		"1 1 udp ":            false,
+		"1 1 udp\n":           false,
+		"1 1\u00a0udp":        false,
+	} {
+		if isSingleSpaced(value) != expected {
+			t.Errorf("unexpected isSingleSpaced result for %q", value)
+		}
+	}
+
+	// replaceICECandidateRelatedAddress does not change a value with no
+	// related address, and fails for unexpected fields.
+
+	value := "1 1 udp 2130706431 192.168.1.50 54321 typ host generation 0"
+	replacedValue, err := replaceICECandidateRelatedAddress(value, false)
+	if err != nil {
+		t.Fatalf("replaceICECandidateRelatedAddress failed: %v", err)
+	}
+	if replacedValue != value {
+		t.Errorf("unexpected value: %s", replacedValue)
+	}
+
+	for _, value := range []string{
+		"1 1 udp 1694498815 192.0.2.1 raddr 192.168.1.50 rport 54321",
+		"1 1 udp 1694498815 192.0.2.1 40000 typ srflx raddr 192.168.1.50",
+		"1 1 udp 1694498815 192.0.2.1 40000 typ srflx raddr 192.168.1.50 54321 rport",
+		"1 1 udp 1694498815 192.0.2.1 40000 typ srflx generation 0 raddr 192.168.1.50 rport 54321",
+	} {
+		_, err := replaceICECandidateRelatedAddress(value, false)
+		if err == nil {
+			t.Errorf("unexpected success: %s", value)
+		}
+	}
+}

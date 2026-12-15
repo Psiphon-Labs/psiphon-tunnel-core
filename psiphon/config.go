@@ -1414,6 +1414,7 @@ type Config struct {
 	InproxyClientShareBrokerClientTransportProbability      *float64                                         `json:",omitempty"`
 	InproxyProxyShareBrokerClientTransportProbability       *float64                                         `json:",omitempty"`
 	InproxyProxyPersonalReturnHomePeriodSeconds             *int                                             `json:",omitempty"`
+	InproxyProxyPersonalReturnHomeJitter                    *float64                                         `json:",omitempty"`
 	InproxyProxyIncompatibleNetworkTypes                    []string                                         `json:",omitempty"`
 	InproxyClientIncompatibleNetworkTypes                   []string                                         `json:",omitempty"`
 	InproxyReplayRetainFailedProbability                    *float64                                         `json:",omitempty"`
@@ -3926,6 +3927,10 @@ func (config *Config) makeConfigParameters() map[string]interface{} {
 
 	if config.InproxyProxyPersonalReturnHomePeriodSeconds != nil {
 		applyParameters[parameters.InproxyProxyPersonalReturnHomePeriod] = fmt.Sprintf("%ds", *config.InproxyProxyPersonalReturnHomePeriodSeconds)
+	}
+
+	if config.InproxyProxyPersonalReturnHomeJitter != nil {
+		applyParameters[parameters.InproxyProxyPersonalReturnHomeJitter] = *config.InproxyProxyPersonalReturnHomeJitter
 	}
 
 	if len(config.InproxyProxyIncompatibleNetworkTypes) > 0 {
