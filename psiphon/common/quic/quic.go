@@ -175,8 +175,8 @@ type Listener struct {
 //
 // rateLimit is an optional per-IP rate limit, for IETF QUIC only. When nil,
 // no rate limit is applied. See RateLimit and RateLimitAction. rateLimit may
-// be called concurrently and with Listener locks held; it must not block or
-// call back into the Listener.
+// be called concurrently, and must not block or call back into the
+// Listener.
 //
 // The limit is applied to each connection once, before Accept returns it:
 //

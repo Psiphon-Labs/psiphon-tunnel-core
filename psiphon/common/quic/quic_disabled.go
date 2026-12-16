@@ -46,7 +46,6 @@ func GQUICEnabled() bool {
 	return false
 }
 
-// Listener is a stub for the server QUIC listener; Listen never returns one.
 // See the declarations in quic.go.
 type RateLimitAction int
 
@@ -58,6 +57,7 @@ const (
 
 type RateLimit func(ip netip.Addr, action RateLimitAction) bool
 
+// Listener is a stub for the server QUIC listener; Listen never returns one.
 type Listener struct {
 	net.Listener
 }

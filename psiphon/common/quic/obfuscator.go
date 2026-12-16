@@ -638,6 +638,27 @@ func (conn *ObfuscatedPacketConn) handshakeStarted(
 
 	// TODO: avoid allocating errors etc. when in a limited state.
 
+	// Refuse a peer that has exceeded the per-IP rate limit. The limit is
+	// only checked here, and the connection is counted against the limit
+	// later, when its handshake completes; see handshakeFinished. An address
+	// validated Initial is not proof that its sender currently receives
+	// packets at its source address: an address validation token may be
+	// replayed, with a spoofed source address, for as long as the token is
+	// valid, and counting here would allow that sender to use up another
+	// IP's limit.
+	//
+	// rateLimit is called before locking peerModesMutex, which is locked
+	// for every packet read, to avoid holding that lock during the call. As
+	// a result, this check precedes the unknown peer and handshake limit
+	// checks below, and a peer that those checks would also refuse is
+	// counted, in limitedFlowCount and by rateLimit, as rate limited.
+	if info.AddrVerified &&
+		conn.rateLimit != nil && !conn.rateLimit(ip, RateLimitRefuse) {
+
+		conn.limitedFlowCount.Add(1)
+		return nil, errors.TraceNew("rate limit exceeded")
+	}
+
 	conn.peerModesMutex.Lock()
 	defer conn.peerModesMutex.Unlock()
 
@@ -662,22 +683,6 @@ func (conn *ObfuscatedPacketConn) handshakeStarted(
 		if conn.concurrentHandshakesByIP[ip] >= maxConcurrentHandshakesPerIP {
 			conn.limitedFlowCount.Add(1)
 			return nil, errors.TraceNew("handshake limit exceeded")
-		}
-
-		// Refuse a peer that has exceeded the per-IP rate limit. The limit
-		// is only checked here, and the connection is counted against the
-		// limit later, when its handshake completes; see handshakeFinished.
-		// An address validated Initial is not proof that its sender
-		// currently receives packets at its source address: an address
-		// validation token may be replayed, with a spoofed source address,
-		// for as long as the token is valid, and counting here would allow
-		// that sender to use up another IP's limit.
-		//
-		// Lock order: rateLimit may be called with peerModesMutex locked,
-		// and must not call back into this conn.
-		if conn.rateLimit != nil && !conn.rateLimit(ip, RateLimitRefuse) {
-			conn.limitedFlowCount.Add(1)
-			return nil, errors.TraceNew("rate limit exceeded")
 		}
 
 		conn.concurrentHandshakesByIP[ip]++
@@ -753,17 +758,20 @@ func (conn *ObfuscatedPacketConn) handshakeFinished(
 
 	conn.concurrentHandshakeCount.Add(-1)
 	ip := common.GetRateLimitAddr(address.Addr())
-	conn.peerModesMutex.Lock()
-	defer conn.peerModesMutex.Unlock()
 
 	// Each connection is counted against the per-IP rate limit here, once
 	// its completed handshake has shown that the peer receives packets at
 	// its source address; see handshakeStarted. When the limit is exceeded,
 	// the connection is closed in place of being returned from
-	// Listener.Accept; see takeRateLimitedConnection.
-	if completed &&
-		conn.rateLimit != nil && !conn.rateLimit(ip, RateLimitCount) {
+	// Listener.Accept; see takeRateLimitedConnection. As in
+	// handshakeStarted, rateLimit is called before locking peerModesMutex.
+	rateLimited := completed &&
+		conn.rateLimit != nil && !conn.rateLimit(ip, RateLimitCount)
 
+	conn.peerModesMutex.Lock()
+	defer conn.peerModesMutex.Unlock()
+
+	if rateLimited {
 		conn.limitedFlowCount.Add(1)
 		conn.rateLimitedConnections[tracingID] = struct{}{}
 	}

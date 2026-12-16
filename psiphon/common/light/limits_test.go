@@ -26,6 +26,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,12 @@ import (
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/prng"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/quic"
 	ietf_quic "github.com/Psiphon-Labs/quic-go"
+)
+
+// Rate limit IPs used in tests.
+var (
+	testLimitIP    = netip.MustParseAddr("192.0.2.1")
+	testLoopbackIP = netip.MustParseAddr("127.0.0.1")
 )
 
 // testLimitsProxy is a TLS light proxy, with a TLS echo server as its
@@ -304,10 +311,11 @@ func TestProxyTLSRateLimit(t *testing.T) {
 
 	// A check does not count a connection or add a rate limiter.
 
-	if !p.proxy.rateLimit("192.0.2.1", quic.RateLimitCheck) {
+	if !p.proxy.rateLimit(
+		p.proxy.tlsRateLimiters, testLimitIP, quic.RateLimitCheck) {
 		t.Fatal("unexpected rate limit")
 	}
-	if _, ok := p.proxy.rateLimiters.Get("192.0.2.1"); ok {
+	if _, ok := p.proxy.tlsRateLimiters.Get(testLimitIP); ok {
 		t.Fatal("unexpected rate limiter")
 	}
 
@@ -332,7 +340,8 @@ func TestProxyTLSRateLimit(t *testing.T) {
 	// is applied, so wait for the limit to be applied to both connections.
 
 	waitFor(t, "unexpected no rate limit", func() bool {
-		return !p.proxy.rateLimit("127.0.0.1", quic.RateLimitCheck)
+		return !p.proxy.rateLimit(
+			p.proxy.tlsRateLimiters, testLoopbackIP, quic.RateLimitCheck)
 	})
 
 	// The next connection is closed, and doesn't remain a pre-header
@@ -658,7 +667,8 @@ func TestProxyRateLimitDisabled(t *testing.T) {
 	})
 
 	for i := 0; i < 10; i++ {
-		if !p.proxy.rateLimit("192.0.2.1", quic.RateLimitCount) {
+		if !p.proxy.rateLimit(
+			p.proxy.tlsRateLimiters, testLimitIP, quic.RateLimitCount) {
 			t.Fatal("unexpected rate limit")
 		}
 	}
@@ -667,12 +677,26 @@ func TestProxyRateLimitDisabled(t *testing.T) {
 // TestProxyQUICRateLimit checks that the per-IP rate limit is applied to
 // QUIC connections, once each, before they are accepted; that the
 // pre-header connection count includes QUIC connections; and that TLS and
-// QUIC connections from one IP share a limit.
+// QUIC connections from one IP have separate limits, so that using up
+// either limit leaves the other unaffected.
 func TestProxyQUICRateLimit(t *testing.T) {
 
 	if !quic.Enabled() {
 		t.Skip("QUIC is not enabled")
 	}
+
+	for _, tlsFirst := range []bool{true, false} {
+		name := "QUIC limit used up first"
+		if tlsFirst {
+			name = "TLS limit used up first"
+		}
+		t.Run(name, func(t *testing.T) {
+			runTestProxyQUICRateLimit(t, tlsFirst)
+		})
+	}
+}
+
+func runTestProxyQUICRateLimit(t *testing.T, tlsFirst bool) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
 	defer cancel()
@@ -737,43 +761,89 @@ func TestProxyQUICRateLimit(t *testing.T) {
 			})
 	}
 
-	// Connections within the limit are accepted and become pre-header
-	// connections. Each is counted against the limit once: if it were
-	// counted again when accepted, the second would be rejected.
+	// preHeaderConnections is the number of pre-header connections before
+	// each step.
+	preHeaderConnections := 0
 
-	for i := 0; i < quantity; i++ {
-		conn, err := dial()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.CloseWithError(0, "")
+	waitForPreHeaderConnection := func() {
+		t.Helper()
+		preHeaderConnections += 1
 		waitFor(t, "missing pre-header connection", func() bool {
-			return p.proxy.preHeaderConnections.Load() == int64(i+1)
+			return p.proxy.preHeaderConnections.Load() ==
+				int64(preHeaderConnections)
 		})
 	}
 
-	if p.proxy.rateLimit("127.0.0.1", quic.RateLimitCheck) {
-		t.Fatal("unexpected no rate limit")
+	// Use up the TLS limit for this IP, with connections which don't
+	// present the obfuscation key. The connections within the limit are
+	// accepted, and the next is closed.
+
+	useUpTLSLimit := func() {
+		t.Helper()
+
+		for i := 0; i < quantity; i++ {
+			tcpConn, err := net.Dial("tcp", p.address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { tcpConn.Close() })
+			waitForPreHeaderConnection()
+		}
+
+		tcpConn, err := net.Dial("tcp", p.address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { tcpConn.Close() })
+		expectClosed(t, tcpConn)
+
+		if p.proxy.rateLimit(
+			p.proxy.tlsRateLimiters, testLoopbackIP, quic.RateLimitCheck) {
+			t.Fatal("unexpected no rate limit")
+		}
 	}
 
-	// The next QUIC connection is refused.
+	// Use up the QUIC limit for this IP. The connections within the limit
+	// are accepted and become pre-header connections. Each is counted
+	// against the limit once: if it were counted again when accepted, the
+	// second would be rejected. The next connection is refused.
 
-	conn, err := dial()
-	if err == nil {
-		conn.CloseWithError(0, "")
-		t.Fatal("unexpected dial success")
+	useUpQUICLimit := func() {
+		t.Helper()
+
+		for i := 0; i < quantity; i++ {
+			conn, err := dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { conn.CloseWithError(0, "") })
+			waitForPreHeaderConnection()
+		}
+
+		if p.proxy.rateLimit(
+			p.proxy.quicRateLimiters, testLoopbackIP, quic.RateLimitCheck) {
+			t.Fatal("unexpected no rate limit")
+		}
+
+		conn, err := dial()
+		if err == nil {
+			conn.CloseWithError(0, "")
+			t.Fatal("unexpected dial success")
+		}
 	}
 
-	// A TLS connection from the same IP is closed.
+	// With one limit used up, the limit for the other ingress protocol is
+	// unaffected.
 
-	tcpConn, err := net.Dial("tcp", p.address)
-	if err != nil {
-		t.Fatal(err)
+	if tlsFirst {
+		useUpTLSLimit()
+		useUpQUICLimit()
+	} else {
+		useUpQUICLimit()
+		useUpTLSLimit()
 	}
-	defer tcpConn.Close()
-	expectClosed(t, tcpConn)
 
-	if p.proxy.preHeaderConnections.Load() != int64(quantity) {
+	if p.proxy.preHeaderConnections.Load() != int64(2*quantity) {
 		t.Fatalf("unexpected pre-header connections: %d",
 			p.proxy.preHeaderConnections.Load())
 	}
@@ -1018,7 +1088,8 @@ func TestProxyRateLimitExpiry(t *testing.T) {
 	allowed := 0
 	start := time.Now()
 	for time.Since(start) < time.Duration(intervals)*interval {
-		if p.proxy.rateLimit("192.0.2.1", quic.RateLimitCount) {
+		if p.proxy.rateLimit(
+			p.proxy.tlsRateLimiters, testLimitIP, quic.RateLimitCount) {
 			allowed += 1
 		}
 		time.Sleep(1 * time.Millisecond)
@@ -1077,7 +1148,8 @@ func TestProxyAcceptCheckOrder(t *testing.T) {
 	}
 
 	isRateLimited := func() bool {
-		return !p.proxy.rateLimit("127.0.0.1", quic.RateLimitCheck)
+		return !p.proxy.rateLimit(
+			p.proxy.tlsRateLimiters, testLoopbackIP, quic.RateLimitCheck)
 	}
 
 	// Reach the pre-header connection limit.
@@ -1500,4 +1572,41 @@ func TestProxyPassthroughRelayClientReset(t *testing.T) {
 	waitFor(t, "relay not released", func() bool {
 		return p.proxy.passthroughRelays.Load() == 0
 	})
+}
+
+// TestGetRateLimitAddr checks the rate limit IP for TCP peer addresses, and
+// that getting it does not allocate.
+func TestGetRateLimitAddr(t *testing.T) {
+
+	for _, testCase := range []struct {
+		addr     net.Addr
+		expected string
+	}{
+		{&net.TCPAddr{IP: net.ParseIP("192.0.2.1").To4(), Port: 1}, "192.0.2.1"},
+		// An IPv4 address in its 16 byte form.
+		{&net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1}, "192.0.2.1"},
+		// IPv6 addresses are rate limited by /56.
+		{&net.TCPAddr{IP: net.ParseIP("2001:db8:1:2ff::1"), Port: 1}, "2001:db8:1:200::"},
+		{&net.TCPAddr{IP: net.ParseIP("fe80::1"), Zone: "eth0", Port: 1}, "fe80::"},
+		{&net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1}, "192.0.2.1"},
+	} {
+		limitIP, ok := getRateLimitAddr(testCase.addr)
+		if !ok || limitIP != netip.MustParseAddr(testCase.expected) {
+			t.Fatalf("unexpected rate limit IP for %s: %s, %v",
+				testCase.addr, limitIP, ok)
+		}
+	}
+
+	_, ok := getRateLimitAddr(&net.TCPAddr{})
+	if ok {
+		t.Fatal("unexpected rate limit IP")
+	}
+
+	addr := net.Addr(&net.TCPAddr{IP: net.ParseIP("2001:db8:1:2ff::1"), Port: 1})
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _ = getRateLimitAddr(addr)
+	})
+	if allocs != 0 {
+		t.Fatalf("unexpected allocations: %v", allocs)
+	}
 }

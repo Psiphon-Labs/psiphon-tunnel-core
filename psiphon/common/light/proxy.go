@@ -207,11 +207,12 @@ type ProxyConfig struct {
 	RelayBufferSize int `json:",omitempty"`
 
 	// PerIPRateLimitQuantity sets the connection rate per PerIPRateLimitInterval
-	// and the burst size, per IPv4 address or IPv6 /56. The rate limit applies
-	// to all connections, including those from peers that do not present the
-	// obfuscation key over TLS; see Proxy. A value of 0 disables the rate
-	// limit. When the host presents all peers with the same source address,
-	// the rate limit applies to all peers together.
+	// and the burst size, per IPv4 address or IPv6 /56, and per ingress
+	// protocol. The rate limit applies to all connections, including those
+	// from peers that do not present the obfuscation key over TLS; see Proxy.
+	// A value of 0 disables the rate limit. When the host presents all peers
+	// with the same source address, the rate limit applies to all peers
+	// together.
 	PerIPRateLimitQuantity *int `json:",omitempty"`
 
 	// PerIPRateLimitInterval specifies the interval for PerIPRateLimitQuantity.
@@ -569,8 +570,15 @@ type Proxy struct {
 
 	limitsMutex                sync.Mutex
 	perIPConcurrentConnections map[string]int
-	rateLimiters               *lrucache.LRUCache[string, *rate.Limiter]
 	proxyLimits                *common.ProxyLimits
+
+	// Each ingress protocol has its own rate limiters, so that connections
+	// that use up an IP's limit for one protocol, which, for TLS, may be
+	// from a peer that does not present the obfuscation key, do not use up
+	// its limit for the other. Rate limiters are created and used with
+	// limitsMutex locked.
+	tlsRateLimiters  *lrucache.LRUCache[netip.Addr, *rate.Limiter]
+	quicRateLimiters *lrucache.LRUCache[netip.Addr, *rate.Limiter]
 
 	dnsResolver *net.Resolver
 	dnsCache    *lrucache.LRUCache[string, netTCPAddrs]
@@ -1010,10 +1018,14 @@ func NewProxy(
 		personalCompartmentID: personalCompartmentID,
 
 		perIPConcurrentConnections: make(map[string]int),
-		rateLimiters: lrucache.NewLRUCache(lrucache.LRUCacheConfig[string, *rate.Limiter]{
-			DefaultTTL: 0,
-			MaxEntries: rateLimiterMaxCacheEntries,
-		}),
+		tlsRateLimiters: lrucache.NewLRUCache(
+			lrucache.LRUCacheConfig[netip.Addr, *rate.Limiter]{
+				MaxEntries: rateLimiterMaxCacheEntries,
+			}),
+		quicRateLimiters: lrucache.NewLRUCache(
+			lrucache.LRUCacheConfig[netip.Addr, *rate.Limiter]{
+				MaxEntries: rateLimiterMaxCacheEntries,
+			}),
 		personalRegionActivity: make(map[string]*regionActivity),
 		commonRegionActivity:   make(map[string]*regionActivity),
 		passthroughConns:       common.NewConns[net.Conn](),
@@ -1545,7 +1557,8 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 					//
 					// TODO: make these limits configurable per Listener.
 					func(ip netip.Addr, action quic.RateLimitAction) bool {
-						return proxy.rateLimit(ip.String(), action)
+						return proxy.rateLimit(
+							proxy.quicRateLimiters, ip, action)
 					})
 			}
 		}
@@ -1677,11 +1690,10 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 				// rejected here is not counted against its IP's rate
 				// limit. A QUIC connection has already been counted
 				// against the rate limit, as described below.
-				preHeader := &preHeaderConn{proxy: proxy}
 				if proxy.preHeaderConnections.Add(1) >
 					int64(proxy.maxUnauthenticatedConcurrent()) {
 
-					preHeader.release()
+					proxy.preHeaderConnections.Add(-1)
 					conn.Close()
 					proxy.updateEventCounts(func(counts *ProxyEventCounts) {
 						counts.RejectedPreHeaderLimit += 1
@@ -1712,9 +1724,11 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 				// TODO: every proxy applies the same per-IP rate limit
 				// values. Should the values vary between proxies?
 				if ingressProtocol == LIGHT_PROTOCOL_TLS {
-					limitIP, ok := getRateLimitIP(conn.RemoteAddr())
-					if ok && !proxy.rateLimit(limitIP, quic.RateLimitCount) {
-						preHeader.release()
+					limitIP, ok := getRateLimitAddr(conn.RemoteAddr())
+					if ok && !proxy.rateLimit(
+						proxy.tlsRateLimiters, limitIP, quic.RateLimitCount) {
+
+						proxy.preHeaderConnections.Add(-1)
 						conn.Close()
 						continue
 					}
@@ -1723,12 +1737,16 @@ func (proxy *Proxy) Run(ctx context.Context) error {
 				handlersMutex.Lock()
 				if handlersStopping {
 					handlersMutex.Unlock()
-					preHeader.release()
+					proxy.preHeaderConnections.Add(-1)
 					conn.Close()
 					continue
 				}
 				handlersWaitGroup.Add(1)
 				handlersMutex.Unlock()
+
+				// The connection is now counted as a pre-header connection
+				// until preHeader.release is called.
+				preHeader := &preHeaderConn{proxy: proxy}
 
 				// Limitation: network changes do not interrupt detached TLS passthrough
 				// relays or QUIC connections not yet returned by Accept.
@@ -2906,29 +2924,41 @@ func (proxy *Proxy) acquireProxyLimit(isPersonal bool) (common.ProxyLimitRelease
 	return release, nil
 }
 
-// getRateLimitIP returns the rate limit IP for a peer address, and false
-// when the address cannot be parsed.
-func getRateLimitIP(addr net.Addr) (string, bool) {
-	clientIP, _, err := net.SplitHostPort(addr.String())
-	if err != nil {
-		return "", false
+// getRateLimitAddr returns the rate limit IP for a peer address, and false
+// when the address has no IP. This does not allocate for a TCP address.
+func getRateLimitAddr(addr net.Addr) (netip.Addr, bool) {
+	var IP netip.Addr
+	if tcpAddr, ok := addr.(*net.TCPAddr); ok {
+		IP = tcpAddr.AddrPort().Addr()
+	} else {
+		addrPort, err := netip.ParseAddrPort(addr.String())
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		IP = addrPort.Addr()
 	}
-	// Remove any IPv6 zone, which net.ParseIP does not accept.
-	clientIP, _, _ = strings.Cut(clientIP, "%")
-	return common.GetRateLimitIP(clientIP), true
+	if !IP.IsValid() {
+		return netip.Addr{}, false
+	}
+	// Use the IPv4 address of an IPv4-mapped IPv6 address, and remove any
+	// IPv6 zone.
+	return common.GetRateLimitAddr(IP.Unmap().WithZone("")), true
 }
 
-// rateLimit applies the per-IP rate limit, and returns false when limitIP
-// has exceeded its limit. See quic.RateLimitAction. For RateLimitCount, the
-// call counts one connection against the limit. Otherwise, the limit is only
-// checked, and no rate limiter is added for limitIP, which may be an
-// unverified IP. A false result for RateLimitCount or RateLimitRefuse is
-// counted as a rejected connection.
+// rateLimit applies the per-IP rate limit, using the rate limiters for an
+// ingress protocol, and returns false when limitIP has exceeded its limit.
+// See quic.RateLimitAction. For RateLimitCount, the call counts one
+// connection against the limit. Otherwise, the limit is only checked, and
+// no rate limiter is added for limitIP, which may be an unverified IP. A
+// false result for RateLimitCount or RateLimitRefuse is counted as a
+// rejected connection.
 //
 // rateLimit is called for each TLS connection, in Run, and is the quic.Listen
 // rate limit callback.
 func (proxy *Proxy) rateLimit(
-	limitIP string, action quic.RateLimitAction) bool {
+	rateLimiters *lrucache.LRUCache[netip.Addr, *rate.Limiter],
+	limitIP netip.Addr,
+	action quic.RateLimitAction) bool {
 
 	consume := action == quic.RateLimitCount
 
@@ -2943,8 +2973,7 @@ func (proxy *Proxy) rateLimit(
 	// write for every connection.
 
 	proxy.limitsMutex.Lock()
-	rateLimiter, expiration, ok :=
-		proxy.rateLimiters.GetWithExpiration(limitIP)
+	rateLimiter, expiration, ok := rateLimiters.GetWithExpiration(limitIP)
 	if !ok {
 		if !consume {
 			proxy.limitsMutex.Unlock()
@@ -2952,15 +2981,13 @@ func (proxy *Proxy) rateLimit(
 		}
 		limit := float64(proxy.rateLimitQuantity) / proxy.rateLimitInterval.Seconds()
 		rateLimiter = rate.NewLimiter(rate.Limit(limit), proxy.rateLimitQuantity)
-		proxy.rateLimiters.Set(
-			limitIP, rateLimiter, 2*proxy.rateLimitInterval)
+		rateLimiters.Set(limitIP, rateLimiter, 2*proxy.rateLimitInterval)
 	}
 	var allowed bool
 	if consume {
 		allowed = rateLimiter.Allow()
 		if ok && time.Until(expiration) < proxy.rateLimitInterval {
-			proxy.rateLimiters.Set(
-				limitIP, rateLimiter, 2*proxy.rateLimitInterval)
+			rateLimiters.Set(limitIP, rateLimiter, 2*proxy.rateLimitInterval)
 		}
 	} else {
 		allowed = rateLimiter.Tokens() >= 1
