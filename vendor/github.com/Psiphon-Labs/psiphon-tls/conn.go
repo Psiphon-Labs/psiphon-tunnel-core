@@ -35,6 +35,16 @@ type Conn struct {
 	handshakeFn func(context.Context) error // (*Conn).clientHandshake or serverHandshake
 	quic        *quicState                  // nil for non-QUIC connections
 
+	// [Psiphon] conn is not constant: replaceConn replaces it when switching
+	// to passthrough; see serverHandshake. passthroughMutex synchronizes
+	// replaceConn with getConn, which is used by methods that may be called
+	// concurrently with the handshake, such as Close. All other access to
+	// conn is either serialized with the handshake or occurs after it.
+	//
+	// Lock contention is not expected. passthroughMutex is per Conn, is held
+	// only to read or replace conn, and is not taken by Read or Write.
+	passthroughMutex sync.Mutex
+
 	// isHandshakeComplete is true if the connection is currently transferring
 	// application data (i.e. is not currently processing a handshake).
 	// isHandshakeComplete is true implies handshakeErr == nil.
@@ -141,41 +151,61 @@ type Conn struct {
 // Cannot just embed net.Conn because that would
 // export the struct field too.
 
+// [Psiphon] getConn returns conn; see Conn.conn.
+func (c *Conn) getConn() net.Conn {
+	c.passthroughMutex.Lock()
+	defer c.passthroughMutex.Unlock()
+	return c.conn
+}
+
+// [Psiphon] replaceConn replaces conn; see Conn.conn.
+func (c *Conn) replaceConn(conn net.Conn) {
+	c.passthroughMutex.Lock()
+	defer c.passthroughMutex.Unlock()
+	c.conn = conn
+}
+
 // LocalAddr returns the local network address.
 func (c *Conn) LocalAddr() net.Addr {
-	return c.conn.LocalAddr()
+	// [Psiphon]
+	return c.getConn().LocalAddr()
 }
 
 // RemoteAddr returns the remote network address.
 func (c *Conn) RemoteAddr() net.Addr {
-	return c.conn.RemoteAddr()
+	// [Psiphon]
+	return c.getConn().RemoteAddr()
 }
 
 // SetDeadline sets the read and write deadlines associated with the connection.
 // A zero value for t means [Conn.Read] and [Conn.Write] will not time out.
 // After a Write has timed out, the TLS state is corrupt and all future writes will return the same error.
 func (c *Conn) SetDeadline(t time.Time) error {
-	return c.conn.SetDeadline(t)
+	// [Psiphon]
+	return c.getConn().SetDeadline(t)
 }
 
 // SetReadDeadline sets the read deadline on the underlying connection.
 // A zero value for t means [Conn.Read] will not time out.
 func (c *Conn) SetReadDeadline(t time.Time) error {
-	return c.conn.SetReadDeadline(t)
+	// [Psiphon]
+	return c.getConn().SetReadDeadline(t)
 }
 
 // SetWriteDeadline sets the write deadline on the underlying connection.
 // A zero value for t means [Conn.Write] will not time out.
 // After a [Conn.Write] has timed out, the TLS state is corrupt and all future writes will return the same error.
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	return c.conn.SetWriteDeadline(t)
+	// [Psiphon]
+	return c.getConn().SetWriteDeadline(t)
 }
 
 // NetConn returns the underlying connection that is wrapped by c.
 // Note that writing to or reading from this connection directly will corrupt the
 // TLS session.
 func (c *Conn) NetConn() net.Conn {
-	return c.conn
+	// [Psiphon]
+	return c.getConn()
 }
 
 // A halfConn represents one direction of the record layer
@@ -883,9 +913,16 @@ func (c *Conn) sendAlertLocked(err alert) error {
 	// This changes the nature of errors that such clients may report when their
 	// TLS handshake fails. This change in behavior is only visible to legitimate
 	// clients.
+	//
+	// The alert is not sent, but it is still returned to the caller as an
+	// error, as it is after a send. Callers such as readRecord return this
+	// error to fail the handshake, beginning passthrough immediately.
 	if c.config.PassthroughAddress != "" {
 		if recorder, ok := c.conn.(*recorderConn); ok && recorder.IsRecording() {
-			return nil
+			if err == alertCloseNotify {
+				return nil
+			}
+			return c.out.setErrorLocked(&net.OpError{Op: "local error", Err: err})
 		}
 	}
 
@@ -1521,7 +1558,8 @@ func (c *Conn) Close() error {
 		// being used to break the Write and/or clean up resources and
 		// avoid sending the alertCloseNotify, which may block
 		// waiting on handshakeMutex or the c.out mutex.
-		return c.conn.Close()
+		// [Psiphon]
+		return c.getConn().Close()
 	}
 
 	var alertErr error
@@ -1531,7 +1569,8 @@ func (c *Conn) Close() error {
 		}
 	}
 
-	if err := c.conn.Close(); err != nil {
+	// [Psiphon]
+	if err := c.getConn().Close(); err != nil {
 		return err
 	}
 	return alertErr
@@ -1618,7 +1657,7 @@ func (c *Conn) handshakeContext(ctx context.Context) (ret error) {
 	} else if ctx.Done() != nil {
 		// Close the connection if ctx is canceled before the function returns.
 		stop := context.AfterFunc(ctx, func() {
-			_ = c.conn.Close()
+			_ = c.getConn().Close() // [Psiphon]
 		})
 		defer func() {
 			if !stop() {

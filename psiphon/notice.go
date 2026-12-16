@@ -36,6 +36,7 @@ import (
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/buildinfo"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/inproxy"
+	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/light"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/parameters"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/protocol"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/stacktrace"
@@ -100,7 +101,17 @@ func GetEmitNetworkParameters() bool {
 // SetNoticeWriter sets a target writer to receive notices. By default,
 // notices are written to stderr. Notices are newline delimited.
 //
+// Apps that act on notices must use only the noticeType and the data fields
+// of structured notices. The message text of Info, Warning and Error notices
+// is for diagnostics only. That text is not an interface: it must not be
+// parsed, and it may change at any time.
+//
 // writer specifies an alternate io.Writer where notices are to be written.
+//
+// Writes are synchronous and may occur while notice or controller locks are
+// held. Reentrancy is unsupported: the writer and any callback it invokes must
+// not call tunnel-core APIs or emit notices synchronously. Dispatch such work
+// asynchronously and return promptly.
 //
 // Notices are encoded in JSON. Here's an example:
 //
@@ -217,12 +228,13 @@ func setNoticeFiles(
 }
 
 const (
-	noticeIsDiagnostic    = 1
-	noticeIsHomepage      = 2
-	noticeClearHomepages  = 4
-	noticeSyncHomepages   = 8
-	noticeSkipRedaction   = 16
-	noticeIsNotDiagnostic = 32
+	noticeIsDiagnostic            = 1
+	noticeIsHomepage              = 2
+	noticeClearHomepages          = 4
+	noticeSyncHomepages           = 8
+	noticeSkipRedaction           = 16
+	noticeIsNotDiagnostic         = 32
+	noticeRedactionForDiagnostics = 64
 )
 
 // outputNotice encodes a notice in JSON and writes it to the output writer.
@@ -273,12 +285,16 @@ func (nl *noticeLogger) outputNotice(noticeType string, noticeFlags uint32, args
 	// diagnostics logs.
 
 	skipRedaction := (noticeFlags&noticeSkipRedaction != 0)
+	writerOutput := output
 
 	if !skipRedaction {
 		// Ensure direct server IPs are not exposed in notices. The "net" package,
 		// and possibly other 3rd party packages, will include destination addresses
 		// in I/O error messages.
 		output = common.RedactIPAddresses(output)
+	}
+	if noticeFlags&noticeRedactionForDiagnostics == 0 {
+		writerOutput = output
 	}
 
 	// Don't call RedactFilePaths here, as the file path redaction can
@@ -328,7 +344,7 @@ func (nl *noticeLogger) outputNotice(noticeType string, noticeFlags uint32, args
 	}
 
 	if !skipWriter {
-		_, _ = nl.writer.Write(output)
+		_, _ = nl.writer.Write(writerOutput)
 	}
 }
 
@@ -423,21 +439,26 @@ func nonConstantSprintf(format, _ string, args ...interface{}) string {
 	return fmt.Sprintf(format, args...)
 }
 
-// NoticeInfo is an informational message
+// NoticeInfo is an informational message. The message text is for
+// diagnostics only and must not be parsed; see SetNoticeWriter.
 func NoticeInfo(format string, args ...interface{}) {
 	singletonNoticeLogger.outputNotice(
 		"Info", noticeIsDiagnostic,
 		"message", nonConstantSprintf(format, "", args...))
 }
 
-// NoticeWarning is a warning message; typically a recoverable error condition
+// NoticeWarning is a warning message; typically a recoverable error
+// condition. The message text is for diagnostics only and must not be
+// parsed; see SetNoticeWriter.
 func NoticeWarning(format string, args ...interface{}) {
 	singletonNoticeLogger.outputNotice(
 		"Warning", noticeIsDiagnostic,
 		"message", nonConstantSprintf(format, "", args...))
 }
 
-// NoticeError is an error message; typically an unrecoverable error condition
+// NoticeError is an error message; typically an unrecoverable error
+// condition. The message text is for diagnostics only and must not be
+// parsed; see SetNoticeWriter.
 func NoticeError(format string, args ...interface{}) {
 	singletonNoticeLogger.outputNotice(
 		"Error", noticeIsDiagnostic,
@@ -710,6 +731,13 @@ func noticeWithDialParameters(noticeType string, dialParams *DialParameters, pos
 			}
 		}
 
+		if protocol.TunnelProtocolUsesLight(dialParams.TunnelProtocol) {
+			metrics := dialParams.GetLightTunnelMetrics()
+			for name, value := range metrics {
+				args = append(args, name, value)
+			}
+		}
+
 		if dialParams.ShadowsocksPrefixSpec != nil {
 			if dialParams.ShadowsocksPrefixSpec.Spec != nil {
 				args = append(args, "ShadowsocksPrefix", dialParams.ShadowsocksPrefixSpec.Name)
@@ -723,8 +751,8 @@ func noticeWithDialParameters(noticeType string, dialParams *DialParameters, pos
 			args = append(args, "DSLPrioritizedTunnelProtocol", dialParams.DSLPrioritizedTunnelProtocol)
 		}
 
-		if dialParams.TunnelLightProxyID != "" {
-			args = append(args, "tunnelPersonalLightProxyID", dialParams.TunnelLightProxyID)
+		if dialParams.LightProxyID != "" {
+			args = append(args, "lightProxyID", dialParams.LightProxyID)
 		}
 
 	}
@@ -1165,16 +1193,29 @@ func NoticeSkipServerEntry(format string, args ...interface{}) {
 		"SkipServerEntry", 0, "reason", reason)
 }
 
-// NoticeInproxyMustUpgrade reports that an in-proxy component requires an app
-// upgrade. Currently this includes running a proxy; and running a client in
-// personal pairing mode. The receiver should alert the user to upgrade the
-// app.
+// NoticeInproxyMustUpgrade reports that a broker requires an app upgrade.
+// It is emitted when either proxy type is enabled or the client uses in-proxy
+// personal pairing. The receiver should alert the user to upgrade the app.
 //
 // There is at most one InproxyMustUpgrade notice emitted per controller run,
 // and an InproxyMustUpgrade notice is followed by a tunnel-core shutdown.
 func NoticeInproxyMustUpgrade() {
 	singletonNoticeLogger.outputNotice(
 		"InproxyMustUpgrade", 0)
+}
+
+// NoticeInproxyProxyStarted reports that the controller is running the proxy.
+func NoticeInproxyProxyStarted() {
+	singletonNoticeLogger.outputNotice("InproxyProxyStarted", 0)
+}
+
+// NoticeInproxyProxyStopped reports that the in-proxy component has stopped,
+// including startup exclusions or failures without a preceding InproxyProxyStarted.
+func NoticeInproxyProxyStopped(reason, message string) {
+
+	singletonNoticeLogger.outputNotice(
+		"InproxyProxyStopped", 0, "reason", reason,
+		"message", common.RedactIPAddressesString(message))
 }
 
 // NoticeInproxyProxyActivity reports proxy usage statistics. The stats are
@@ -1222,9 +1263,119 @@ func NoticeInproxyProxyTotalActivity(
 		"totalBytesDown", totalBytesDown)
 }
 
-// NoticeLightProxyAvailable indicates that a light proxy is available for use.
+// NoticeLightProxyAvailable indicates that a fallback Light proxy is
+// available for use. It is not emitted for personal or common Light tunnels.
 func NoticeLightProxyAvailable() {
 	singletonNoticeLogger.outputNotice("LightProxyAvailable", 0)
+}
+
+// NoticeLightProxyStartReady reports that StartLightProxy may be called. It
+// is emitted once per Controller.Run, when EnableRunningLightProxy is set.
+func NoticeLightProxyStartReady() {
+	singletonNoticeLogger.outputNotice("LightProxyStartReady", 0)
+}
+
+// NoticeLightProxyListening reports a bound Light proxy endpoint.
+// The address is unredacted for the host app, which needs the bound
+// endpoint, such as a system-assigned port, and redacted in diagnostic files.
+// The host app must also redact the address in its own diagnostics.
+func NoticeLightProxyListening(address, protocol string) {
+	singletonNoticeLogger.outputNotice(
+		"LightProxyListening", noticeRedactionForDiagnostics,
+		"address", address,
+		"protocol", protocol)
+}
+
+// NoticeLightProxyStarted reports that all Light proxy listeners are ready.
+func NoticeLightProxyStarted() {
+	singletonNoticeLogger.outputNotice("LightProxyStarted", 0)
+}
+
+// NoticeLightProxyStopped reports that the hosted Light proxy has stopped.
+// Listener startup failures also emit this notice, without LightProxyStarted.
+func NoticeLightProxyStopped() {
+	singletonNoticeLogger.outputNotice("LightProxyStopped", 0)
+}
+
+// NoticeLightProxyListenError reports a listener startup failure.
+// The address is unredacted for the host app and redacted in diagnostic files.
+// The host app must also redact the address in its own diagnostics.
+func NoticeLightProxyListenError(listenAddress, message string) {
+	singletonNoticeLogger.outputNotice(
+		"LightProxyListenError", noticeRedactionForDiagnostics,
+		"listenAddress", listenAddress,
+		"message", common.RedactIPAddressesString(message))
+}
+
+// NoticeLightProxyActivity reports the hosted Light proxy's current connection
+// count and bytes transferred since the previous update.
+// Limitation: aggregate counts include pre-header and passthrough activity
+// without personal/common attribution. Independently sampled aggregate and
+// region counters may also differ at interval boundaries.
+//
+// This is not a diagnostic notice: the user app has requested this notice
+// with EmitLightProxyActivity for functionality such as traffic display;
+// and this frequent notice is not intended to be included with feedback.
+func NoticeLightProxyActivity(
+	currentConnectionCount int64,
+	bytesUp int64,
+	bytesDown int64,
+	bytesDurationMilliseconds int64,
+	personalRegionActivity, commonRegionActivity map[string]light.RegionActivitySnapshot) {
+
+	singletonNoticeLogger.outputNotice(
+		"LightProxyActivity", noticeIsNotDiagnostic,
+		"currentConnectionCount", currentConnectionCount,
+		"bytesUp", bytesUp,
+		"bytesDown", bytesDown,
+		"bytesDurationMilliseconds", bytesDurationMilliseconds,
+		"personalRegionActivity", personalRegionActivity,
+		"commonRegionActivity", commonRegionActivity)
+}
+
+// NoticeLightProxyEventCounts reports counts of hosted Light proxy events
+// that are not reported individually: connections rejected while paused, by
+// the per-IP rate limit, by the pre-header connection limit, and by the TLS
+// passthrough relay limit; connections that failed before completing the
+// Light proxy header; and irregular connections, by irregularity. The counts
+// are for the period since the previous notice. The notice is emitted about
+// once per minute and when the proxy stops, is not emitted when there are no
+// events to report, and requires EmitLightProxyActivity. This is a
+// diagnostic notice.
+func NoticeLightProxyEventCounts(
+	rejectedPaused int64,
+	rejectedRateLimited int64,
+	rejectedPreHeaderLimit int64,
+	rejectedRelayLimit int64,
+	preHeaderFailures int64,
+	irregularConnections map[string]int64) {
+
+	if irregularConnections == nil {
+		irregularConnections = map[string]int64{}
+	}
+
+	singletonNoticeLogger.outputNotice(
+		"LightProxyEventCounts", noticeIsDiagnostic,
+		"rejectedPaused", rejectedPaused,
+		"rejectedRateLimited", rejectedRateLimited,
+		"rejectedPreHeaderLimit", rejectedPreHeaderLimit,
+		"rejectedRelayLimit", rejectedRelayLimit,
+		"preHeaderFailures", preHeaderFailures,
+		"irregularConnections", irregularConnections)
+}
+
+// NoticeLightProxyTotalActivity reports the hosted Light proxy's current
+// connection count and byte totals since startup. This is a diagnostic notice.
+func NoticeLightProxyTotalActivity(
+	currentConnectionCount int64,
+	totalBytesUp int64,
+	totalBytesDown int64) {
+
+	singletonNoticeLogger.outputNotice(
+		"LightProxyTotalActivity", noticeIsDiagnostic,
+		"currentConnectionCount", currentConnectionCount,
+		"totalBytesUp", totalBytesUp,
+		"totalBytesDown", totalBytesDown)
 }
 
 // NoticeDSLAccessTokenAvailable indicates that an opaque DSL access token is
@@ -1416,7 +1567,7 @@ type NoticeLineWriter struct {
 	lineBuffer strings.Builder
 }
 
-// NoticeLineWriter initializes a new NoticeLineWriter
+// NewNoticeLineWriter initializes a new NoticeLineWriter
 func NewNoticeLineWriter(noticeType string) *NoticeLineWriter {
 	return &NoticeLineWriter{noticeType: noticeType}
 }

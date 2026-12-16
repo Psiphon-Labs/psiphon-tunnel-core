@@ -26,9 +26,13 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/netip"
+	"time"
 
+	tls "github.com/Psiphon-Labs/psiphon-tls"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/errors"
+	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/obfuscator"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/prng"
 	"github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon/common/transforms"
 )
@@ -41,6 +45,17 @@ func Enabled() bool {
 func GQUICEnabled() bool {
 	return false
 }
+
+// See the declarations in quic.go.
+type RateLimitAction int
+
+const (
+	RateLimitCheck RateLimitAction = iota
+	RateLimitRefuse
+	RateLimitCount
+)
+
+type RateLimit func(ip netip.Addr, action RateLimitAction) bool
 
 // Listener is a stub for the server QUIC listener; Listen never returns one.
 type Listener struct {
@@ -55,11 +70,16 @@ func Listen(
 	_ common.Logger,
 	_ func(string, error, common.LogFields),
 	_ string,
+	_ net.PacketConn,
 	_ bool,
 	_ int,
 	_ string,
+	_ *obfuscator.SeedHistory,
+	_ *tls.Certificate,
 	_ bool,
-	_ bool) (net.Listener, error) {
+	_ bool,
+	_ bool,
+	_ RateLimit) (net.Listener, error) {
 
 	return nil, errors.TraceNew("operation is not enabled")
 }
@@ -78,9 +98,31 @@ func Dial(
 	_ int,
 	_ bool,
 	_ bool,
+	_ string,
 	_ *common.TLSClientSessionCacheWrapper) (net.Conn, error) {
 
 	return nil, errors.TraceNew("operation is not enabled")
+}
+
+type Conn struct {
+	net.Conn
+}
+
+func (*Conn) GracefulShutdown(_ time.Duration) {
+}
+
+func (*Conn) AcceptStream(_ context.Context) error {
+	return errors.TraceNew("operation is not enabled")
+}
+
+func (*Conn) ExportKeyingMaterial(
+	_ string, _ []byte, _ int) ([]byte, error) {
+
+	return nil, errors.TraceNew("operation is not enabled")
+}
+
+func (*Conn) GetTLSConnectionState() (tls.ConnectionState, error) {
+	return tls.ConnectionState{}, errors.TraceNew("operation is not enabled")
 }
 
 type QUICTransporter struct {

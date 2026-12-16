@@ -256,7 +256,7 @@ func (p *PRNG) ExpFloat64Range(min, max, lambda float64) float64 {
 	}
 	var value float64
 	for {
-		value = min + (rand.ExpFloat64()/lambda)*(max-min)
+		value = min + (p.rand.ExpFloat64()/lambda)*(max-min)
 		if value <= max {
 			break
 		}

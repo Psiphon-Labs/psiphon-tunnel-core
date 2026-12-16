@@ -425,10 +425,13 @@ func Disabled_TestRandomStreamLimit(t *testing.T) {
 
 	// Use large blocks to get close to the key stream limit.
 
-	var b [2 * 1024 * 1024 * 1024]byte
+	// The block size fits in a 32-bit int, so that this file compiles for
+	// 32-bit targets.
+
+	b := make([]byte, 1024*1024*1024)
 	n := int64(0)
 
-	for i := 0; i < 127; i++ {
+	for i := 0; i < 255; i++ {
 		p.Read(b[:])
 		n += int64(len(b))
 	}

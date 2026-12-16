@@ -387,6 +387,17 @@ func (conn *ThrottledConn) Write(buffer []byte) (int, error) {
 	return totalWritten, nil
 }
 
+// CloseWrite closes the write side of the underlying conn, when it supports
+// that operation, as a TCP conn does. CloseWrite does not close the
+// ThrottledConn.
+func (conn *ThrottledConn) CloseWrite() error {
+	closeWriter, ok := conn.Conn.(interface{ CloseWrite() error })
+	if !ok {
+		return errors.TraceNew("CloseWrite is not supported")
+	}
+	return errors.Trace(closeWriter.CloseWrite())
+}
+
 func (conn *ThrottledConn) Close() error {
 
 	// Ensure close channel only called once.

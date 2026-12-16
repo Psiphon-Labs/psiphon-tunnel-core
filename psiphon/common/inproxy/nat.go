@@ -57,7 +57,7 @@ func (m NATMapping) IsValid() bool {
 	return m.String() != ""
 }
 
-// NATMapping is a NAT filtering behavior defined in RFC 4787, section 5.
+// NATFiltering is a NAT filtering behavior defined in RFC 4787, section 5.
 type NATFiltering int32
 
 const (

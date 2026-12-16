@@ -53,6 +53,10 @@ Thumbs.db
 .gradle/
 build/
 
+# The gradle build/ pattern above must not exclude vendored Go packages that
+# are named build.
+!vendor/**/build/
+
 # Visual Studio Code
 .vscode/
 
